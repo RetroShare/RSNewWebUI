@@ -6,7 +6,6 @@ const peopleUtil = require('people/people_util');
 const {
   State,
   fetchIdDetails,
-  loadGxsIdentities,
   loadOwnGxsIds,
   preloadAllChatHistory,
   syncFilter,
@@ -22,6 +21,8 @@ const {
 const PeopleSidebar = require('people/people_sidebar');
 const DetailsTab = require('people/people_details_tab');
 const ChatTab = require('people/people_chat_tab');
+const icon = require('icon');
+const widget = require('widgets');
 
 const PeopleLayout = () => {
   let stopWatchingOwnIds;
@@ -38,12 +39,11 @@ const PeopleLayout = () => {
       //  The friend list carries the locations the direct chat history is keyed
       //  by, so the preload only has its full candidate set once it landed.
       Data.refreshGpgDetails().then(() => {
-        preloadAllChatHistory();
+        if (State.mainTab === 'chats') preloadAllChatHistory();
         m.redraw();
       });
-      loadGxsIdentities();
       loadOwnGxsIds().then(() => {
-        preloadAllChatHistory();
+        if (State.mainTab === 'chats') preloadAllChatHistory();
         //  "Start private chat" from a chat room routes here with the chat tab
         //  preselected, but nothing ever opened the tunnel: the pane sat on its
         //  Connecting spinner for good. That intent is explicit, so it is
@@ -99,45 +99,40 @@ const PeopleLayout = () => {
         // Right Side Details / Actions Pane
         m('.people-right-pane', [
           m('.mobile-pane-header', [
-            m('button.mobile-back-button', {
-              type: 'button',
+            m(widget.BackButton, {
+              label: State.mainTab === 'chats' ? 'Back to Chats' : 'Back to People',
               onclick: () => { State.mobilePane = 'list'; },
-            }, [m('i.fas.fa-chevron-left'), State.mainTab === 'chats' ? ' Chats' : ' People']),
+            }),
             m('strong', name || 'Profile'),
           ]),
           State.selectedId && details
             ? [
-                m('.network-tabs', [
-                  m(
-                    'button.tab-btn' + (State.activeTab === 'details' ? '.active' : ''),
-                    {
-                      onclick: () => {
-                        State.activeTab = 'details';
-                        State.mobilePane = 'detail';
-                        stopStatusPolling();
-                      },
-                    },
-                    'Profile Details'
-                  ),
-                  m(
-                    'button.tab-btn' + (State.activeTab === 'chat' ? '.active' : ''),
-                    {
-                      onclick: () => {
-                        State.activeTab = 'chat';
-                        State.mobilePane = 'detail';
-                        markDistantChatRead(State.selectedId);
-                        initializeDistantChat();
-                      },
-                    },
-                    'Chat Conversation'
-                  ),
-                ]),
+                m(widget.Segmented, {
+                  variant: 'underline',
+                  class: 'network-tabs',
+                  ariaLabel: 'Identity view',
+                  value: State.activeTab,
+                  options: [
+                    { id: 'details', label: 'Profile Details' },
+                    { id: 'chat', label: 'Chat Conversation' },
+                  ],
+                  onSelect: (tab) => {
+                    State.activeTab = tab;
+                    State.mobilePane = 'detail';
+                    if (tab === 'details') {
+                      stopStatusPolling();
+                    } else {
+                      markDistantChatRead(State.selectedId);
+                      initializeDistantChat();
+                    }
+                  },
+                }),
                 m('.network-tab-content' + (State.activeTab === 'chat' ? '.network-chat-tab-content' : ''), [
                   State.activeTab === 'details' ? m(DetailsTab) : m(ChatTab),
                 ]),
               ]
             : m('.network-pane-placeholder', [
-                m('i.fas.fa-users'),
+                icon('users'),
                 m('p', 'Select an identity from the left panel to view profile details or perform actions.'),
               ]),
         ]),
@@ -166,7 +161,7 @@ const PeopleLayout = () => {
                     State.showMailCompose = false;
                   },
                 },
-                m('i.fas.fa-times')
+                icon('times')
               )
             )
           ),
