@@ -26,6 +26,8 @@ const State = {
   gxsIdToDetailsMap: {},
   gxsIdentities: [],
   chatHistoryMap: {}, // gpgId -> { lastMsg, lastTime }
+  historyDiscoveryLoading: false,
+  historyDiscoveryHasMore: true,
   unreadChatCount: {}, // gpgId -> unread messages received during this session
   currentChatPeerId: null,
   chatMessages: [],
@@ -163,10 +165,10 @@ function fetchIdDetails(gxsId) {
   if (!gxsId) return;
   if (State.gxsIdToDetailsMap[gxsId] === undefined) {
     State.gxsIdToDetailsMap[gxsId] = null;
-    rs.rsJsonApiRequest('/rsIdentity/getIdDetails', { id: gxsId }, (detData) => {
-      if (detData && detData.details) {
-        State.gxsIdToDetailsMap[gxsId] = detData.details;
-        const pgpId = detData.details.mPgpId;
+    peopleUtil.loadIdentityDetails(gxsId).then((details) => {
+      if (details) {
+        State.gxsIdToDetailsMap[gxsId] = details;
+        const pgpId = details.mPgpId;
         if (pgpId && pgpId !== '0000000000000000') {
           State.gpgToGxsIdMap[pgpId.toLowerCase()] = gxsId;
         }
@@ -177,12 +179,7 @@ function fetchIdDetails(gxsId) {
 }
 
 function loadGxsIdentities() {
-  rs.rsJsonApiRequest('/rsIdentity/getIdentitiesSummaries', {}, (data) => {
-    if (data && data.ids) {
-      State.gxsIdentities = data.ids.map((u) => u.mGroupId);
-      m.redraw();
-    }
-  });
+  State.gxsIdentities = rs.userList.users.map((user) => user.mGroupId);
 }
 
 function startDirectChat(sslId) {
@@ -220,54 +217,76 @@ function isSystemMsg(msg) {
 
 let historyPreloadInFlight = null;
 let historyPreloadLogin = null;
+const HISTORY_DISCOVERY_BATCH_SIZE = 25;
+const HISTORY_DISCOVERY_TIMEOUT_MS = 15000;
+const historyPreloadedLocations = new Set();
+const historyAttemptedLocations = new Map();
 
-function preloadNetworkChatHistory() {
-  //  The preload belongs to one login (rs.loginKey.generation bumps at every
-  //  credential change): the next login must not share the old in-flight
-  //  run -- which read the OLD friend list -- and the old run's answers must
-  //  not write previews under the new session.
+function refreshNetworkHistoryDiscovery() {
   const login = rs.loginKey.generation;
-  if (historyPreloadInFlight && historyPreloadLogin === login) return historyPreloadInFlight;
-  historyPreloadLogin = login;
-  const gpgIds = Object.keys(Data.gpgDetails || {});
-  const tasks = gpgIds.map((gpgId) => async () => {
-    if (!gpgId || gpgId === '0000000000000000') return;
+  if (historyPreloadLogin !== login) {
+    historyPreloadLogin = login;
+    historyPreloadInFlight = null;
+    historyPreloadedLocations.clear();
+    historyAttemptedLocations.clear();
+    State.historyDiscoveryLoading = false;
+  }
+  const sources = new Map();
+  Object.entries(Data.gpgDetails || {}).forEach(([gpgId, friend]) => {
+    (friend.locations || []).forEach(({ id }) => {
+      if (id && gpgId && gpgId !== '0000000000000000') sources.set(id, { gpgId, sslId: id });
+    });
+  });
+  const candidates = Array.from(sources.values());
+  State.historyDiscoveryHasMore = candidates.some(({ sslId }) => !historyPreloadedLocations.has(sslId));
+  return candidates;
+}
 
-    const friend = Data.gpgDetails[gpgId];
-    const sslIds = Array.from(new Set(
-      ((friend && friend.locations) || []).map((location) => location.id).filter(Boolean)
-    ));
-
-    // Each queued friend loads its locations sequentially, keeping the total
-    // number of history requests within the network queue's concurrency limit.
-    const messageGroups = [];
-    for (const sslId of sslIds) {
-      await rs.rsJsonApiRequest(
+function preloadNetworkChatHistory(loadMore = false) {
+  if (State.mainTab !== 'chats') return Promise.resolve();
+  const candidates = refreshNetworkHistoryDiscovery();
+  const login = rs.loginKey.generation;
+  if (historyPreloadInFlight) return historyPreloadInFlight;
+  if (!loadMore && historyAttemptedLocations.size) return Promise.resolve();
+  State.historyDiscoveryLoading = true;
+  m.redraw();
+  const tasks = candidates
+    .filter(({ sslId }) => !historyPreloadedLocations.has(sslId))
+    .sort((a, b) => (historyAttemptedLocations.get(a.sslId) || 0) - (historyAttemptedLocations.get(b.sslId) || 0))
+    .slice(0, HISTORY_DISCOVERY_BATCH_SIZE)
+    .map(({ gpgId, sslId }) => async () => {
+      if (rs.loginKey.generation !== login || State.mainTab !== 'chats' || m.route.get().split('/')[1] !== 'network') return;
+      historyAttemptedLocations.set(sslId, (historyAttemptedLocations.get(sslId) || 0) + 1);
+      const response = await rs.rsJsonApiRequest(
         '/rsHistory/getMessages',
         { chatPeerId: directChatId(sslId), loadCount: 20 },
-        (msgData, success) => messageGroups.push(
-          success && msgData && Array.isArray(msgData.msgs) ? msgData.msgs : []
-        )
-      ).catch(() => {});
-    }
-    const userMsgs = messageGroups.flat().filter(
-      (message) => !message.isSystem && !isSystemMsg(message.message || message.msg)
-    ).sort(
-      (a, b) => (a.sendTime || a.recvTime || 0) - (b.sendTime || b.recvTime || 0)
-    );
-    if (userMsgs.length === 0) return;
-    //  An answer from the previous login's run must not write previews into
-    //  the next session.
-    if (rs.loginKey.generation !== login) return;
-    const last = userMsgs[userMsgs.length - 1];
-    State.chatHistoryMap[gpgId] = {
-      lastMsg: last.message || last.msg || '',
-      lastTime: last.sendTime || last.recvTime || Math.floor(Date.now() / 1000),
-    };
-    m.redraw();
-  });
+        undefined, true, {}, JSON.parse, JSON.stringify, null, { timeout: HISTORY_DISCOVERY_TIMEOUT_MS }
+      );
+      if (rs.loginKey.generation !== login) return;
+      const messages = response?.body?.msgs;
+      if (response?.status !== 200 || !Array.isArray(messages)) return;
+      historyPreloadedLocations.add(sslId);
+      const userMsgs = messages.filter(
+        (message) => !message.isSystem && !isSystemMsg(message.message || message.msg)
+      ).sort(
+        (a, b) => (a.sendTime || a.recvTime || 0) - (b.sendTime || b.recvTime || 0)
+      );
+      if (userMsgs.length === 0) return;
+      const last = userMsgs[userMsgs.length - 1];
+      const lastTime = last.sendTime || last.recvTime || Math.floor(Date.now() / 1000);
+      if (!State.chatHistoryMap[gpgId] || lastTime > State.chatHistoryMap[gpgId].lastTime) {
+        State.chatHistoryMap[gpgId] = { lastMsg: last.message || last.msg || '', lastTime };
+      }
+      m.redraw();
+    });
   historyPreloadInFlight = Data.runQueued(tasks)
-    .finally(() => { if (historyPreloadLogin === login) historyPreloadInFlight = null; });
+    .finally(() => {
+      if (historyPreloadLogin !== login || rs.loginKey.generation !== login) return;
+      historyPreloadInFlight = null;
+      State.historyDiscoveryLoading = false;
+      refreshNetworkHistoryDiscovery();
+      m.redraw();
+    });
   return historyPreloadInFlight;
 }
 
@@ -477,6 +496,7 @@ module.exports = {
   startDirectChat,
   getOnlineSslId,
   preloadNetworkChatHistory,
+  refreshNetworkHistoryDiscovery,
   loadDirectChatMessages,
   receiveDirectChatMessage,
   markDirectChatRead,

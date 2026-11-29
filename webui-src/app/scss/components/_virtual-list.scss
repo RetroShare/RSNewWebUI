@@ -1,0 +1,15 @@
+.friends-scroll.virtual-list {
+  min-height: 0;
+  overflow-anchor: none;
+}
+
+.virtual-list__row { display: flow-root; }
+.virtual-list__spacer { flex: none; pointer-events: none; }
+
+.list-discovery {
+  display: flex;
+  flex: none;
+  justify-content: center;
+  padding: var(--s2);
+  border-top: var(--stroke) solid var(--line-soft);
+}

@@ -1,11 +1,11 @@
 const m = require('mithril');
+const rs = require('rswebui');
 const Data = require('network/network_data');
 const compose = require('mail/mail_compose');
 const {
   State,
   loadOwnProfile,
   loadGxsIdentities,
-  fetchIdDetails,
   startDirectChat,
   getOnlineSslId,
   preloadNetworkChatHistory,
@@ -25,7 +25,7 @@ const NetworkLayout = () => {
       // Keep the active-chat list current even when no conversation is open.
       loadDirectChatMessages();
       Data.refreshGpgDetails().then(() => {
-        preloadNetworkChatHistory();
+        if (State.mainTab === 'chats') preloadNetworkChatHistory();
         m.redraw();
       });
       loadOwnProfile();
@@ -36,13 +36,14 @@ const NetworkLayout = () => {
         ? Data.gpgDetails[State.selectedFriendGpgId]
         : null;
 
-      const selectedGxsId = State.selectedFriendGpgId
-        ? State.gpgToGxsIdMap[State.selectedFriendGpgId.toLowerCase()]
+      const selectedPgpId = State.selectedFriendGpgId?.toLowerCase();
+      const selectedGxsId = selectedPgpId
+        ? State.gpgToGxsIdMap[selectedPgpId] || Object.keys(rs.userList.userMap).find(
+          (id) => rs.userList.userMap[id].pgpId?.toLowerCase() === selectedPgpId
+        )
         : null;
 
-      if (State.selectedFriendGpgId && !selectedGxsId && State.gxsIdentities) {
-        State.gxsIdentities.forEach((gxsId) => fetchIdDetails(gxsId));
-      }
+      if (selectedGxsId) State.gpgToGxsIdMap[selectedPgpId] = selectedGxsId;
 
       return m('.network-container' + (State.mobilePane === 'detail' ? '.mobile-detail-open' : ''), [
         m('.network-left-pane', [m(OwnProfileCard), m(FriendsList)]),

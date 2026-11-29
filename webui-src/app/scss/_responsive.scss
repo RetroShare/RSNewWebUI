@@ -59,16 +59,10 @@
 
   .board-card--compact {
     display: flex;
-    align-items: flex-start;
+    align-items: center;
     gap: var(--s2);
     padding: var(--s2);
     margin-bottom: 0;
-
-    .board-card__image-container {
-      align-self: flex-start;
-      width: var(--group-logo);
-      height: var(--group-logo);
-    }
 
     .board-card__image { object-fit: cover; }
 

@@ -6,7 +6,6 @@ const peopleUtil = require('people/people_util');
 const {
   State,
   fetchIdDetails,
-  loadGxsIdentities,
   loadOwnGxsIds,
   preloadAllChatHistory,
   syncFilter,
@@ -40,12 +39,11 @@ const PeopleLayout = () => {
       //  The friend list carries the locations the direct chat history is keyed
       //  by, so the preload only has its full candidate set once it landed.
       Data.refreshGpgDetails().then(() => {
-        preloadAllChatHistory();
+        if (State.mainTab === 'chats') preloadAllChatHistory();
         m.redraw();
       });
-      loadGxsIdentities();
       loadOwnGxsIds().then(() => {
-        preloadAllChatHistory();
+        if (State.mainTab === 'chats') preloadAllChatHistory();
         //  "Start private chat" from a chat room routes here with the chat tab
         //  preselected, but nothing ever opened the tunnel: the pane sat on its
         //  Connecting spinner for good. That intent is explicit, so it is

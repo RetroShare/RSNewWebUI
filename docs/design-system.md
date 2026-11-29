@@ -133,6 +133,11 @@ channels. `--select-chevron` supplies a theme-specific SVG for select controls.
   for pills.
 - Controls: `--control` (30) and bare icon buttons `--glyph` (26), on desktop
   and mobile. `--touch` is for navigation and gesture areas, not all buttons.
+- `--virtual-row-estimate` seeds list scroll geometry until actual row heights
+  are measured; it does not fix or enlarge the row height.
+- Compact board post thumbnails use `--board-thumbnail-width` with a 16:9 box
+  on desktop and mobile, vertically centered within each post row.
+  Group logos keep the separate square `--group-logo` sizing.
 - Icons: use `icon()` with names from `webui-src/make-src/icons.js`. It builds
   the Phosphor sprite. Label icon-only controls; decorative icons stay hidden
   from assistive technology.
@@ -177,6 +182,16 @@ Measurements above are in CSS pixels. Use token names in styles, not literals.
   accessible title, especially when the visible label disappears on phones.
 - `Sidebar`: routed links or real buttons for local-state navigation.
 - `ChatComposer`: shared attachments, emoji, message field and send action.
+- `VirtualList`: measured-height windowing for Network and People. Render only
+  viewport rows plus a small buffer. Search uses the complete cached metadata,
+  not just mounted rows. History discovery starts only on the Chats tab; list
+  rendering must not request every contact's history or full identity details.
+  Discover at most 25 history sources per batch, then offer Find more
+  conversations. Keep successful empty results cached for the login and stop
+  queued work when the user leaves Chats. Prioritize unchecked sources over
+  failed retries, and refresh availability when contact metadata arrives.
+  Full conversation enumeration needs
+  a Core summary API; do not hide an unbounded scan behind virtual rows.
 - `.group-table`: shared board/channel/forum lists, with icon, linked name,
   optional description, post count and last activity. Phone layouts hide counts.
 - Desktop rail: `--nav-item-width` adds room beside the selection edge, with
@@ -239,6 +254,7 @@ not all one generic row or modal; preserve the existing page-specific behavior.
 | Group table | `scss/components/_group-table.scss` | Board/channel/forum lists rendered by their `*_util.js` modules |
 | `TableLoading` / `ListError` | `widgets.js`, `scss/components/_group-table.scss` | Pending group lists and retryable loading failures |
 | `TableBranch` | `table_branch.js`, `scss/components/_table-branch.scss` | Animated file folders and nested forum replies |
+| `VirtualList` | `virtual_list.js`, `scss/components/_virtual-list.scss` | Network friends/conversations and People identities/conversations |
 | `select()` | `select.js`, `scss/components/_select.scss` | Settings, identity choices and list filters |
 | Settings shell | `config/config_resolver.js`, `scss/pages/_config.scss` | Shared headings and layouts for all settings sections |
 | Network graph | `network/network_graph.js`, `network/graph_canvas.js`, `network/graph_physics.js`, `network/graph_viewport.js`, `scss/pages/_network-graph.scss` | Cached discovery, rectangular projection, bounded canvas rendering and on-demand springs |

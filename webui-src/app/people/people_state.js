@@ -13,6 +13,8 @@ const State = {
   ownGxsIds: [],
   gpgToGxsIdMap: {},
   chatHistoryMap: {}, // gxsId -> { lastMsg, lastTime }
+  historyDiscoveryLoading: false,
+  historyDiscoveryHasMore: true,
   unreadChatCount: {}, // gxsId -> new incoming messages not yet opened
   showMailCompose: false,
   activeTab: 'details',
@@ -150,6 +152,9 @@ function drainBufferedChatMessages(session) {
 //  allowed to go stale and be asked again.
 const SELECTED_DETAILS_TTL_MS = 60 * 1000;
 const detailsFetchedAt = {};
+const detailsInFlight = new Set();
+const detailsRetryTimers = new Map();
+let detailsSelection;
 
 function refreshSelectedIdDetails() {
   const gxsId = State.selectedId;
@@ -161,8 +166,9 @@ function refreshSelectedIdDetails() {
   //  the entry is what the pane renders, and emptying it would blank the whole
   //  profile for the length of a round trip.
   detailsFetchedAt[gxsId] = Date.now();
-  rs.rsJsonApiRequest('/rsIdentity/getIdDetails', { id: gxsId }, (detData) => {
-    const details = detData && detData.details;
+  const login = rs.loginKey.generation;
+  peopleUtil.loadIdentityDetails(gxsId, true).then((details) => {
+    if (rs.loginKey.generation !== login) return;
     if (details && peopleUtil.isUsableIdentityId(String(details.mId || ''))) {
       State.gxsIdToDetailsMap[gxsId] = details;
       m.redraw();
@@ -171,31 +177,38 @@ function refreshSelectedIdDetails() {
 }
 
 function fetchIdDetails(gxsId, attempt = 0) {
+  const selectionChanged = attempt === 0 && detailsSelection !== gxsId;
+  if (attempt === 0) detailsSelection = gxsId;
   if (!peopleUtil.isUsableIdentityId(gxsId)) return;
+  const retryFailed = selectionChanged && State.gxsIdToDetailsMap[gxsId] === null && !detailsInFlight.has(gxsId);
+  if (retryFailed) State.gxsIdToDetailsMap[gxsId] = undefined;
   if (State.gxsIdToDetailsMap[gxsId] === undefined) {
+    const login = rs.loginKey.generation;
+    clearTimeout(detailsRetryTimers.get(gxsId));
+    detailsRetryTimers.delete(gxsId);
+    detailsInFlight.add(gxsId);
     detailsFetchedAt[gxsId] = Date.now();
     State.gxsIdToDetailsMap[gxsId] = null; // Mark as loading
-    rs.rsJsonApiRequest('/rsIdentity/getIdDetails', { id: gxsId }, (detData) => {
-      const details = detData && detData.details;
+    peopleUtil.loadIdentityDetails(gxsId, attempt > 0 || retryFailed).then((details) => {
+      detailsInFlight.delete(gxsId);
+      if (rs.loginKey.generation !== login) return;
       const detailsId = details && String(details.mId || '');
       if (details && peopleUtil.isUsableIdentityId(detailsId)) {
-        State.gxsIdToDetailsMap[gxsId] = detData.details;
-        const pgpId = detData.details.mPgpId;
+        State.gxsIdToDetailsMap[gxsId] = details;
+        const pgpId = details.mPgpId;
         if (pgpId && pgpId !== '0000000000000000') {
           State.gpgToGxsIdMap[pgpId.toLowerCase()] = gxsId;
         }
         m.redraw();
-      } else if (attempt < 5) {
-        setTimeout(() => {
+      } else if (State.selectedId === gxsId && attempt < 5) {
+        const timer = setTimeout(() => {
+          detailsRetryTimers.delete(gxsId);
+          if (State.selectedId !== gxsId || rs.loginKey.generation !== login) return;
           State.gxsIdToDetailsMap[gxsId] = undefined;
           fetchIdDetails(gxsId, attempt + 1);
         }, 250 * (attempt + 1));
+        detailsRetryTimers.set(gxsId, timer);
       } else {
-        //  Give up on this id, but do NOT restore `undefined`: that is the
-        //  value which makes this function fire a request, and two of the
-        //  callers sit inside a view (people_sidebar). Every redraw would then
-        //  start the whole six request chain again, forever, for any id the
-        //  core never resolves. `null` keeps the entry marked as attempted.
         State.gxsIdToDetailsMap[gxsId] = null;
       }
     });
@@ -911,24 +924,6 @@ function markDistantChatRead(gxsId) {
 //  getting a slot.
 const HISTORY_PRELOAD_CONCURRENCY = 4;
 
-function runQueued(tasks, concurrency, onDone) {
-  let next = 0;
-  let finished = 0;
-  const startNext = () => {
-    if (finished >= tasks.length) return;
-    if (next >= tasks.length) return;
-    tasks[next++](() => {
-      finished++;
-      if (finished >= tasks.length) {
-        if (onDone) onDone();
-        return;
-      }
-      startNext();
-    });
-  };
-  for (let i = 0; i < concurrency && i < tasks.length; i++) startNext();
-}
-
 //  `newerOnly` keeps the previous behaviour of the two callers: the distant
 //  history is the first answer and simply wins, the private one only replaces
 //  it when it carries a more recent message.
@@ -951,23 +946,28 @@ function rememberLastHistoryMessage(gxsId, msgData, success, newerOnly) {
   m.redraw();
 }
 
-function historyPreloadTask(gxsId, chatPeerId, newerOnly) {
-  return (done) => rs.rsJsonApiRequest(
-    '/rsHistory/getMessages',
-    {
-      chatPeerId,
-      loadCount: 20,
-    },
-    (msgData, success) => {
-      //  done() must run whatever happens: rswebui swallows exceptions thrown
-      //  by callbacks, and a lost slot would stall the queue for good.
-      try {
-        rememberLastHistoryMessage(gxsId, msgData, success, newerOnly);
-      } finally {
-        done();
-      }
+function historyPreloadTask(gxsId, chatPeerId, newerOnly, login) {
+  return async () => {
+    if (rs.loginKey.generation !== login || State.mainTab !== 'chats' || m.route.get().split('/')[1] !== 'people') {
+      return;
     }
-  );
+    const pid = chatPeerId.distant_chat_id;
+    if (historyPreloadedPids.has(pid)) {
+      return;
+    }
+    historyPreloadedPids.add(pid);
+    historyAttemptedPids.set(pid, (historyAttemptedPids.get(pid) || 0) + 1);
+    return rs.rsJsonApiRequest(
+      '/rsHistory/getMessages',
+      { chatPeerId, loadCount: 20 },
+      (msgData, success) => {
+        if (rs.loginKey.generation !== login) return;
+        if (!success || !Array.isArray(msgData?.msgs)) historyPreloadedPids.delete(pid);
+        rememberLastHistoryMessage(gxsId, msgData, success, newerOnly);
+      },
+      true, {}, JSON.parse, JSON.stringify, null, { timeout: HISTORY_DISCOVERY_TIMEOUT_MS }
+    );
+  };
 }
 
 function distantChatIdFor(pid) {
@@ -997,7 +997,7 @@ function privateChatIdFor(sslId) {
 //  request. One identity per known PGP key means hundreds of those per visit.
 function locationIdsOf(gxsId) {
   const details = State.gxsIdToDetailsMap[gxsId];
-  const pgpId = details ? details.mPgpId : null;
+  const pgpId = details?.mPgpId || rs.userList.userMap[gxsId]?.pgpId;
   if (!pgpId || pgpId === '0000000000000000') return [];
   const friend = Data.gpgDetails[pgpId.toLowerCase()];
   if (!friend || !friend.locations) return [];
@@ -1027,46 +1027,75 @@ function chatPeerCandidates() {
   return Array.from(ids).filter(peopleUtil.isUsableIdentityId);
 }
 
-//  Repeated calls are the norm here: the layout, the sidebar and the Chats tab
-//  all ask for a preload, and the tab asks again at every click.
-const HISTORY_PRELOAD_MIN_INTERVAL_MS = 30 * 1000;
+const HISTORY_DISCOVERY_BATCH_SIZE = 25;
+const HISTORY_DISCOVERY_TIMEOUT_MS = 15000;
 let historyPreloadRunning = false;
-let historyPreloadedAt = 0;
+let historyPreloadLogin = null;
+const historyPreloadedPids = new Set();
+const historyAttemptedPids = new Map();
+let historySourcesKey = '';
+let historyCandidates = [];
 
-function preloadAllChatHistory() {
+function refreshPeopleHistoryDiscovery() {
+  const login = rs.loginKey.generation;
+  if (historyPreloadLogin !== login) {
+    historyPreloadLogin = login;
+    historyPreloadRunning = false;
+    State.historyDiscoveryHasMore = true;
+    historyPreloadedPids.clear();
+    historyAttemptedPids.clear();
+    historySourcesKey = '';
+    historyCandidates = [];
+  }
+  const peers = chatPeerCandidates();
+  const ownIds = State.ownGxsIds || [];
+  const key = JSON.stringify([peers, ownIds]);
+  if (key !== historySourcesKey) {
+    const sources = new Map();
+    peers.forEach((gxsId) => ownIds.forEach((ownId) => {
+      const pid = peopleUtil.distantChatPid(ownId, gxsId);
+      if (pid) sources.set(pid, { gxsId, pid });
+    }));
+    historyCandidates = Array.from(sources.values());
+    historySourcesKey = key;
+  }
+  State.historyDiscoveryHasMore = historyCandidates.some(({ pid }) => !historyPreloadedPids.has(pid));
+  return historyCandidates;
+}
+
+function preloadAllChatHistory(loadMore = false) {
+  if (State.mainTab !== 'chats') return;
+  refreshPeopleHistoryDiscovery();
+  const login = rs.loginKey.generation;
   if (historyPreloadRunning) return;
-  const now = Date.now();
-  if (historyPreloadedAt && now - historyPreloadedAt < HISTORY_PRELOAD_MIN_INTERVAL_MS) return;
+  if (!loadMore && historyAttemptedPids.size) return;
 
   historyPreloadRunning = true;
-  historyPreloadedAt = now;
+  State.historyDiscoveryLoading = true;
+  m.redraw();
 
   peopleUtil.ownIds((ownIds) => {
-    //  The candidates come from the friend list and the contact flags, which
-    //  are loaded in parallel with this: nothing to probe yet only means the
-    //  answers have not landed, so the interval must not lock the next try out.
-    const tasks = [];
-
-    chatPeerCandidates().forEach((gxsId) => {
-      (ownIds || []).forEach((ownId) => {
-        const pid = peopleUtil.distantChatPid(ownId, gxsId);
-        if (pid) tasks.push(historyPreloadTask(gxsId, distantChatIdFor(pid), false));
-      });
-
-      // Direct messages are keyed only by an SSL location, not by the GXS
-      // identity used for a distant chat. Assigning that same SSL history to
-      // every GXS identity belonging to the PGP friend creates duplicate chat
-      // rows. Direct chat belongs to Network; this list is keyed by the exact
-      // GXS identity whose distant tunnel history matched above.
-    });
+    if (rs.loginKey.generation !== login) return;
+    State.ownGxsIds = ownIds || [];
+    const tasks = refreshPeopleHistoryDiscovery()
+      .filter(({ pid }) => !historyPreloadedPids.has(pid))
+      .sort((a, b) => (historyAttemptedPids.get(a.pid) || 0) - (historyAttemptedPids.get(b.pid) || 0))
+      .slice(0, HISTORY_DISCOVERY_BATCH_SIZE)
+      .map(({ gxsId, pid }) => historyPreloadTask(gxsId, distantChatIdFor(pid), true, login));
 
     if (tasks.length === 0) {
       historyPreloadRunning = false;
-      historyPreloadedAt = 0;
+      State.historyDiscoveryLoading = false;
+      State.historyDiscoveryHasMore = false;
+      m.redraw();
       return;
     }
-    runQueued(tasks, HISTORY_PRELOAD_CONCURRENCY, () => {
+    Data.runQueued(tasks, HISTORY_PRELOAD_CONCURRENCY).finally(() => {
+      if (rs.loginKey.generation !== login) return;
       historyPreloadRunning = false;
+      State.historyDiscoveryLoading = false;
+      refreshPeopleHistoryDiscovery();
+      m.redraw();
     });
   });
 }
@@ -1190,6 +1219,7 @@ module.exports = {
   scrollChatToBottom,
   isSystemMsg,
   preloadAllChatHistory,
+  refreshPeopleHistoryDiscovery,
   loadAllHistoryForSelectedPeer,
   loadOlderChatHistory,
   fetchIdDetails,
@@ -1216,4 +1246,3 @@ module.exports = {
   switchChatIdentity,
   refreshSelectedIdDetails,
 };
-

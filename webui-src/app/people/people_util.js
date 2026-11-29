@@ -190,23 +190,31 @@ const UserAvatar = () => ({
 });
 
 const identityDetailsCache = new Map();
+let identityDetailsLogin;
 
-function loadIdentityDetails(id) {
+function loadIdentityDetails(id, force = false) {
   if (!id || id === '0000000000000000') return Promise.resolve(null);
+  const login = rs.loginKey?.generation;
+  if (identityDetailsLogin !== login) {
+    identityDetailsCache.clear();
+    identityDetailsLogin = login;
+  }
   const cached = identityDetailsCache.get(id);
-  if (cached && Object.prototype.hasOwnProperty.call(cached, 'details')) {
+  if (!force && cached && Object.prototype.hasOwnProperty.call(cached, 'details')) {
     return Promise.resolve(cached.details);
   }
   if (cached && cached.promise) return cached.promise;
 
   const promise = rs.rsJsonApiRequest('/rsIdentity/getIdDetails', { id })
     .then((response) => {
+      if (rs.loginKey?.generation !== login) return null;
       const details = response && response.body ? response.body.details : null;
       identityDetailsCache.set(id, { details });
       m.redraw();
       return details;
     })
     .catch(() => {
+      if (rs.loginKey?.generation !== login) return null;
       identityDetailsCache.set(id, { details: null });
       return null;
     });
@@ -380,4 +388,5 @@ module.exports = {
   contactlist,
   isUsableIdentityId,
   distantChatPid,
+  loadIdentityDetails,
 };

@@ -5,6 +5,7 @@ const peopleUtil = require('people/people_util');
 const chatPreviewText = require('chat/chat_preview');
 const icon = require('icon');
 const widget = require('widgets');
+const VirtualList = require('virtual_list');
 const {
   State,
   startDirectChat,
@@ -12,6 +13,8 @@ const {
   setOwnCustomStateString,
   setOwnStatus,
   markDirectChatRead,
+  preloadNetworkChatHistory,
+  refreshNetworkHistoryDiscovery,
 } = require('network/network_state');
 
 function formatRelativeTime(ts) {
@@ -128,6 +131,7 @@ const OwnProfileCard = () => {
 const FriendsList = () => {
   return {
     view: () => {
+      if (State.mainTab === 'chats') refreshNetworkHistoryDiscovery();
       const search = State.searchString.toLowerCase();
       const allGpgEntries = Object.entries(Data.gpgDetails || {});
 
@@ -191,16 +195,20 @@ const FriendsList = () => {
             ],
             onSelect: (tab) => {
               State.mainTab = tab;
+              if (tab === 'chats') preloadNetworkChatHistory();
             },
           }),
         ]),
-        m('.friends-scroll', [
-          displayFriends.length === 0
-            ? m(
+        m(VirtualList, {
+          label: State.mainTab === 'network' ? 'Friends' : 'Conversations',
+          resetKey: `${State.mainTab}:${search}`,
+          items: displayFriends,
+          itemKey: ([gpgId]) => gpgId,
+          empty: m(
                 'p.friends-empty',
                 State.mainTab === 'network' ? 'No friends found' : 'No active chats found'
-              )
-            : displayFriends.map(([gpgId, friend]) => {
+              ),
+          renderItem: ([gpgId, friend]) => {
                 const avatar = friend.avatar ? { mData: { base64: friend.avatar } } : undefined;
                 const firstLetter = (friend.name || '?').slice(0, 1).toUpperCase();
                 const isSelected = State.selectedFriendGpgId === gpgId;
@@ -283,8 +291,14 @@ const FriendsList = () => {
                     ]),
                   ]
                 );
-              }),
-        ]),
+              },
+        }),
+        State.mainTab === 'chats' && (State.historyDiscoveryLoading || State.historyDiscoveryHasMore) &&
+          m('.list-discovery', [
+            State.historyDiscoveryLoading
+              ? m(widget.Loading, { label: 'Checking local conversations…' })
+              : m('button[type=button]', { onclick: () => preloadNetworkChatHistory(true) }, 'Find more conversations'),
+          ]),
       ]);
     },
   };

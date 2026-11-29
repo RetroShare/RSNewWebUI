@@ -67,6 +67,9 @@ const RsEventsType = {
 };
 
 const API_URL = 'http://127.0.0.1:9092';
+let eventQueueXhr = null;
+let eventQueueRetry = null;
+let eventQueueEpoch = 0;
 const loginKey = {
   generation: 0,
   username: sessionStorage.getItem('rs_username') || '',
@@ -77,6 +80,7 @@ const loginKey = {
 
 // Make this as object property?
 function setKeys(username, password, url = API_URL, verified = true) {
+  if (!verified) stopEventQueue();
   if (loginKey.username !== username || loginKey.passwd !== password
     || loginKey.url !== url || loginKey.isVerified !== verified) loginKey.generation += 1;
   loginKey.username = username;
@@ -97,6 +101,21 @@ function setKeys(username, password, url = API_URL, verified = true) {
 function logout() {
   setKeys('', '', loginKey.url, false);
   m.route.set('/');
+}
+
+function stopEventQueue() {
+  eventQueueEpoch += 1;
+  clearTimeout(eventQueueRetry);
+  eventQueueRetry = null;
+  const xhr = eventQueueXhr;
+  eventQueueXhr = null;
+  if (xhr) xhr.abort();
+}
+
+function expireSession(generation) {
+  if (generation !== loginKey.generation || !loginKey.isVerified) return;
+  setKeys(loginKey.username, loginKey.passwd, loginKey.url, false);
+  m.route.set('/', null, { replace: true });
 }
 
 //  What the API is doing, seen from this browser. Shown on the Debug page: a
@@ -153,6 +172,7 @@ function rsJsonApiRequest(
   config = null,
   options = {}
 ) {
+  const generation = loginKey.generation;
   headers['Accept'] = 'application/json';
   if (loginKey.isVerified) {
     if (loginKey.username && loginKey.passwd) {
@@ -180,7 +200,7 @@ function rsJsonApiRequest(
         return {
           status: xhr.status,
           statusText: xhr.statusText,
-          body: handleDeserialize(response),
+          body: xhr.status === 401 || xhr.status === 403 ? {} : handleDeserialize(response),
         };
       },
       serialize: handleSerialize,
@@ -211,8 +231,7 @@ function rsJsonApiRequest(
           && performance.now() - startedAt >= options.timeout;
         if (!result.timedOut) connectionState.status = result.status !== 0;
         if (result.status === 401 || result.status === 403) {
-          setKeys(loginKey.username, loginKey.passwd, loginKey.url, false);
-          m.route.set('/');
+          expireSession(generation);
         } else if (result.timedOut) {
           console.warn('[RS] Request timed out:', path);
         } else if (result.status === 0) {
@@ -233,7 +252,8 @@ function rsJsonApiRequest(
       //  Reaching here after a valid 200 means the body could not be parsed,
       //  i.e. the response was cut short. The core answered and is still there;
       //  it is the answer that did not survive the trip.
-      connectionState.status = httpStatus === 200;
+      connectionState.status = httpStatus !== 0;
+      if (httpStatus === 401 || httpStatus === 403) expireSession(generation);
       try {
         callback(e, false);
       } catch (cbErr) {
@@ -391,6 +411,9 @@ const userList = {
               userList.userMap[gid] = {
                 name: info.mMeta.mGroupName,
                 isContact: info.mIsAContact,
+                pgpId: info.mPgpId,
+                avatar: info.mImage,
+                lastUsage: info.mLastUsageTS,
               };
             }
           });
@@ -448,9 +471,23 @@ function startEventQueue(
   loginHeader = {},
   displayAuthError = () => { },
   displayErrorMessage = () => { },
-  successful = () => { }
+  successful = () => { },
+  epoch = eventQueueEpoch
 ) {
+  if (epoch !== eventQueueEpoch) return;
   const xhr = new window.XMLHttpRequest();
+  eventQueueXhr = xhr;
+  const generation = loginKey.generation;
+  const isCurrent = () => epoch === eventQueueEpoch && eventQueueXhr === xhr;
+  const reconnect = () => {
+    if (!isCurrent() || eventQueueRetry !== null) return;
+    eventQueueRetry = setTimeout(() => {
+      eventQueueRetry = null;
+      if (!isCurrent()) return;
+      apiStats.eventsRestarts += 1;
+      startEventQueue(info, loginHeader, displayAuthError, displayErrorMessage, successful, epoch);
+    }, 5000);
+  };
   let lastIndex = 0;
   xhr.open('POST', loginKey.url + '/rsEvents/registerEventsHandler', true);
 
@@ -472,14 +509,17 @@ function startEventQueue(
   });
 
   xhr.onreadystatechange = () => {
-    if (xhr.readyState === 4) {
-      if (xhr.status === 401) {
+    if (isCurrent() && xhr.readyState === 4 && (xhr.status === 401 || xhr.status === 403)) {
+      if (loginKey.isVerified) expireSession(generation);
+      else {
+        stopEventQueue();
         displayAuthError('Incorrect login/password.');
       }
     }
   };
 
   xhr.onprogress = (ev) => {
+    if (!isCurrent() || xhr.status !== 200) return;
     const currIndex = xhr.responseText.length;
     apiStats.eventsBytes = currIndex;
     apiStats.lastEventAt = Date.now();
@@ -517,22 +557,23 @@ function startEventQueue(
         });
       if (currIndex > 1e6) {
         // max 1 MB eventQueue
-        startEventQueue('restart queue');
+        startEventQueue(info, loginHeader, displayAuthError, displayErrorMessage, successful, epoch);
         xhr.abort();
       }
     }
   };
 
-  xhr.onload = () => { };
+  xhr.onload = () => {
+    if (!isCurrent()) return;
+    connectionState.status = xhr.status !== 0;
+    reconnect();
+  };
 
   xhr.onerror = (err) => {
-    apiStats.eventsRestarts += 1;
+    if (!isCurrent()) return;
+    connectionState.status = false;
     console.error('[RS] Event Queue XHR error occurred:', err);
-    // Retry after 5 seconds to avoid silent event loss
-    setTimeout(() => {
-      console.log('[RS] Retrying event queue connection...');
-      startEventQueue(info, loginHeader, displayAuthError, displayErrorMessage, successful);
-    }, 5000);
+    reconnect();
   };
 
   // We need to send an eventType to registerEventsHandler
@@ -542,7 +583,11 @@ function startEventQueue(
 }
 
 function logon(loginHeader, displayAuthError, displayErrorMessage, successful) {
+  stopEventQueue();
+  let authenticated = false;
   startEventQueue('login', loginHeader, displayAuthError, displayErrorMessage, () => {
+    if (authenticated) return;
+    authenticated = true;
     successful();
     userList.loadUsers();
   });

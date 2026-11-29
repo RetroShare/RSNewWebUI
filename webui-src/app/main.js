@@ -304,6 +304,10 @@ const MobileNavigation = () => {
 const Layout = () => {
   return {
     oninit: () => {
+      if (!rs.loginKey.isVerified) {
+        m.route.set('/', null, { replace: true });
+        return;
+      }
       mail.Messages.load();
       [rs.RsEventsType.MAIL_STATUS, rs.RsEventsType.MAIL_TAG].forEach((eventType) => {
         if (!rs.events[eventType]) {
@@ -326,7 +330,7 @@ const Layout = () => {
       };
     },
     view: (vnode) =>
-      m('.content', [
+      rs.loginKey.isVerified ? m('.content', [
         m(navbar),
         m(
           '.main-container',
@@ -346,7 +350,7 @@ const Layout = () => {
             m(MobileNavigation),
           ]
         ),
-      ]),
+      ]) : null,
   };
 };
 

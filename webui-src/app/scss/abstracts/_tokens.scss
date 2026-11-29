@@ -128,6 +128,8 @@
   --measure: 68ch;       /* reading column */
   --popover-wide: 24rem; /* identity cards with label/value rows */
   --group-logo: 64px;
+  --virtual-row-estimate: var(--group-logo);
+  --board-thumbnail-width: calc(var(--group-logo) * 16 / 9);
   --home-logo-size: 90px;
   --home-logo-size-mobile: 60px;
   --group-count-column: 6rem;

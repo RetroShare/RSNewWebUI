@@ -6,13 +6,13 @@ const peopleUtil = require('people/people_util');
 const chatPreviewText = require('chat/chat_preview');
 const ownIdsLayout = require('people/people_ownids');
 const icon = require('icon');
+const VirtualList = require('virtual_list');
 const { CreateIdentity } = ownIdsLayout;
 const {
   State,
   isSystemMsg,
   preloadAllChatHistory,
-  fetchIdDetails,
-  loadGxsIdentities,
+  refreshPeopleHistoryDiscovery,
   getSafeAvatar,
   get64Num,
   stopStatusPolling,
@@ -20,8 +20,6 @@ const {
   markDistantChatRead,
   isDistantChatActive,
 } = require('people/people_state');
-
-const LIST_RENDER_CAP = 200;
 
 function formatRelativeTime(ts) {
   if (!ts) return '';
@@ -36,9 +34,10 @@ function formatRelativeTime(ts) {
 const PeopleSidebar = () => {
   return {
     oninit: () => {
-      preloadAllChatHistory();
+      if (State.mainTab === 'chats') preloadAllChatHistory();
     },
     view: () => {
+      if (State.mainTab === 'chats') refreshPeopleHistoryDiscovery();
       // 1. Determine list based on mainTab ('people' vs 'chats')
       let displayItems;
 
@@ -78,9 +77,6 @@ const PeopleSidebar = () => {
         // Chats Tab: ONLY identities that have real chat history (ignoring system tunnel status logs)
         displayItems = chatPeerIds
           .map((gxsId) => {
-            //  Details are fetched for the handful of peers actually listed,
-            //  not for every identity the node has ever seen.
-            fetchIdDetails(gxsId);
             const entry = rs.userList.userMap[gxsId];
             const name = entry && entry.name ? entry.name : (rs.userList.username(gxsId) || 'Unknown');
             return { mGroupId: gxsId, mGroupName: name };
@@ -102,12 +98,6 @@ const PeopleSidebar = () => {
         });
       }
 
-      //  "All Users" is every identity the node has ever seen -- tens of
-      //  thousands on an old profile. Rendering them all builds that many DOM
-      //  rows and fires one getIdDetails per row from inside this view. The
-      //  list is capped instead, and the search narrows it.
-      const shownItems = displayItems.slice(0, LIST_RENDER_CAP);
-      const hiddenCount = displayItems.length - shownItems.length;
       const createIdentityButton = State.mainTab === 'people' && State.activeFilter === 'own' &&
         m('button.btn-add-id.is-primary[title=Create New Identity]', {
           onclick: () => widget.popupMessage(
@@ -200,10 +190,13 @@ const PeopleSidebar = () => {
 
         // Scrollable List Container
         m('.friends-list-container', [
-          m('.friends-scroll', [
-            displayItems.length === 0
-              ? m('.network-pane-placeholder', State.mainTab === 'chats' ? 'No active chats' : 'No identities found')
-              : shownItems.map((item) => {
+          m(VirtualList, {
+            label: State.mainTab === 'people' ? 'Identities' : 'Conversations',
+            resetKey: `${State.mainTab}:${State.activeFilter}:${State.searchString}`,
+            items: displayItems,
+            itemKey: (item) => State.mainTab === 'people' && State.activeFilter === 'own' ? item : item.mGroupId,
+            empty: m('.network-pane-placeholder', State.mainTab === 'chats' ? 'No active chats' : 'No identities found'),
+            renderItem: (item) => {
                   let gxsId;
                   if (State.mainTab === 'people' && State.activeFilter === 'own') {
                     gxsId = item;
@@ -211,24 +204,23 @@ const PeopleSidebar = () => {
                     gxsId = item.mGroupId;
                   }
 
-                  fetchIdDetails(gxsId);
                   const itemDetails = State.gxsIdToDetailsMap[gxsId];
+                  const itemEntry = rs.userList.userMap[gxsId];
                   const displayName = (itemDetails && (itemDetails.mNickname || itemDetails.mGroupName))
                     || (State.mainTab === 'people' && State.activeFilter === 'own'
                       ? rs.userList.username(gxsId)
                       : item.mGroupName)
                     || 'Loading…';
-                  const itemAvatar = getSafeAvatar(itemDetails);
+                  const itemAvatar = getSafeAvatar(itemDetails) || itemEntry?.avatar;
                   const itemFirstLetter = (displayName || '?').slice(0, 1).toUpperCase();
                   const isSelected = State.selectedId === gxsId;
 
-                  const itemEntry = rs.userList.userMap[gxsId];
                   const itemIsContact = itemEntry && itemEntry.isContact;
                   const itemIsOwn = State.ownGxsIds.includes(gxsId);
                   const hasActiveTunnel = isDistantChatActive(gxsId);
 
                   const hist = State.chatHistoryMap[gxsId];
-                  const lastTS = hist ? hist.lastTime : (itemDetails ? get64Num(itemDetails.mLastUsageTS) : 0);
+                  const lastTS = hist ? hist.lastTime : get64Num(itemDetails?.mLastUsageTS || itemEntry?.lastUsage);
                   const relativeTimeStr = formatRelativeTime(lastTS);
                   const lastMsgText = hist && hist.lastMsg
                     ? chatPreviewText(hist.lastMsg)
@@ -354,10 +346,14 @@ const PeopleSidebar = () => {
                       ]),
                     ]
                   );
-                }),
-            hiddenCount > 0 && m('.friends-list-more',
-              `${hiddenCount} more identities — search to narrow the list`),
-          ]),
+                },
+          }),
+          State.mainTab === 'chats' && (State.historyDiscoveryLoading || State.historyDiscoveryHasMore) &&
+            m('.list-discovery', [
+              State.historyDiscoveryLoading
+                ? m(widget.Loading, { label: 'Checking local conversations…' })
+                : m('button[type=button]', { onclick: () => preloadAllChatHistory(true) }, 'Find more conversations'),
+            ]),
 
           // Context Menu
           State.activeMenu && (() => {
@@ -429,7 +425,6 @@ const PeopleSidebar = () => {
                           //  only loadUsers() refreshes: reloading the identity
                           //  summaries alone left the list showing the old state.
                           rs.userList.loadUsers();
-                          loadGxsIdentities();
                         }
                       }
                     );
