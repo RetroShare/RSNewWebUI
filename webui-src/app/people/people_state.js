@@ -177,8 +177,14 @@ function refreshSelectedIdDetails() {
 }
 
 function fetchIdDetails(gxsId, attempt = 0) {
-  const selectionChanged = attempt === 0 && detailsSelection !== gxsId;
-  if (attempt === 0) detailsSelection = gxsId;
+  //  A failed lookup is asked again when the user selects the identity again.
+  //  Only State.selectedId is a selection: the chat tab also asks for the
+  //  "Chatting as" identity in the same render, and comparing with the last
+  //  caller's id turned every render into a new selection, which re-sent a
+  //  failing lookup at every redraw.
+  const isSelected = gxsId === State.selectedId;
+  const selectionChanged = attempt === 0 && isSelected && detailsSelection !== gxsId;
+  if (attempt === 0 && isSelected) detailsSelection = gxsId;
   if (!peopleUtil.isUsableIdentityId(gxsId)) return;
   const retryFailed = selectionChanged && State.gxsIdToDetailsMap[gxsId] === null && !detailsInFlight.has(gxsId);
   if (retryFailed) State.gxsIdToDetailsMap[gxsId] = undefined;
@@ -200,10 +206,12 @@ function fetchIdDetails(gxsId, attempt = 0) {
           State.gpgToGxsIdMap[pgpId.toLowerCase()] = gxsId;
         }
         m.redraw();
-      } else if (State.selectedId === gxsId && attempt < 5) {
+      } else if (attempt < 5) {
+        //  Bounded retries for every id: the core answers false until it has
+        //  loaded an identity into its cache, the "Chatting as" one included.
         const timer = setTimeout(() => {
           detailsRetryTimers.delete(gxsId);
-          if (State.selectedId !== gxsId || rs.loginKey.generation !== login) return;
+          if (rs.loginKey.generation !== login) return;
           State.gxsIdToDetailsMap[gxsId] = undefined;
           fetchIdDetails(gxsId, attempt + 1);
         }, 250 * (attempt + 1));
