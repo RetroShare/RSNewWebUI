@@ -12,6 +12,12 @@ const GROUP_SUBSCRIBE_NOT_SUBSCRIBED = 0x08;
 const GROUP_MY_BOARD = GROUP_SUBSCRIBE_ADMIN + GROUP_SUBSCRIBE_SUBSCRIBED + GROUP_SUBSCRIBE_PUBLISH;
 const GXS_VOTE_DOWN = 0x0001;
 const GXS_VOTE_UP = 0x0002;
+// rsgxscommon.h: vote flags belong to this node, not the selected identity.
+const POST_VOTE_MASK = 0x00030000;
+const POST_VOTE_UP = 0x00010000;
+const POST_VOTE_DOWN = 0x00020000;
+const postVoteStates = new Map();
+let postVoteLogin;
 
 // rsgxscircles.h:50
 const PUBLIC = 1; // Public distribution
@@ -336,20 +342,22 @@ function popupmessage(message, modalClass = '', options = {}) {
 //  the retally (one board per tick, asynchronous write), revert the
 //  optimistic bump on screen, and stick -- updateDisplayBoards never
 //  refreshes cached content. Bounded retries; on give-up the bump stays.
-function refetchPostAfterRetally(postGrpId, postMsgId, baseline, attempt = 0) {
+function refetchPostAfterRetally(postGrpId, postMsgId, baseline, attempt = 0, generation = rs.loginKey.generation) {
   setTimeout(async () => {
+    if (rs.loginKey.generation !== generation) return;
     try {
       const res = await rs.rsJsonApiRequest('/rsPosted/getBoardContent', {
         boardId: postGrpId,
         contentsIds: [postMsgId],
       });
+      if (rs.loginKey.generation !== generation) return;
       const post = res && res.body && res.body.retval
         && ((res.body.posts || res.body.postList || [])[0]);
       if (!post) return;
       const up = Number(post.mUpVotes || 0);
       const down = Number(post.mDownVotes || 0);
       if (up === baseline.up && down === baseline.down) {
-        if (attempt < 3) refetchPostAfterRetally(postGrpId, postMsgId, baseline, attempt + 1);
+        if (attempt < 3) refetchPostAfterRetally(postGrpId, postMsgId, baseline, attempt + 1, generation);
         return;
       }
       if (!Data.Posts[postGrpId]) Data.Posts[postGrpId] = {};
@@ -359,7 +367,30 @@ function refetchPostAfterRetally(postGrpId, postMsgId, baseline, attempt = 0) {
   }, 30000);
 }
 
+function getPostVoteState(boardId, msgId, post) {
+  const login = JSON.stringify([rs.loginKey.url, rs.loginKey.username, rs.loginKey.generation]);
+  if (postVoteLogin !== login) {
+    postVoteStates.clear();
+    postVoteLogin = login;
+  }
+  const key = JSON.stringify([boardId, msgId]);
+  if (!postVoteStates.has(key)) postVoteStates.set(key, { pending: null, confirmed: null, hasVoted: false });
+  const state = postVoteStates.get(key);
+  const entry = Data.Posts[boardId]?.[msgId];
+  const current = entry?.post || entry || post;
+  const flags = Number(current?.mMeta?.mMsgStatus || 0) & POST_VOTE_MASK;
+  if (flags === POST_VOTE_UP) state.confirmed = GXS_VOTE_UP;
+  else if (flags === POST_VOTE_DOWN) state.confirmed = GXS_VOTE_DOWN;
+  state.hasVoted = Boolean(state.hasVoted || state.confirmed || flags || current?.mHaveVoted);
+  return state;
+}
+
 async function voteForPost(postGrpId, postMsgId, voteType, voterId = null) {
+  const state = getPostVoteState(postGrpId, postMsgId);
+  if (state.pending || state.hasVoted) return false;
+  const generation = rs.loginKey.generation;
+  state.pending = voteType;
+  m.redraw();
   try {
     let authorId = voterId;
     if (!authorId) {
@@ -373,6 +404,7 @@ async function voteForPost(postGrpId, postMsgId, voteType, voterId = null) {
       authorId = ownIds[0];
     }
 
+    if (rs.loginKey.generation !== generation) return false;
     const res = await rs.rsJsonApiRequest('/rsPosted/voteForPost', {
       postGrpId,
       postMsgId,
@@ -380,7 +412,10 @@ async function voteForPost(postGrpId, postMsgId, voteType, voterId = null) {
       vote: voteType,
     });
 
+    if (rs.loginKey.generation !== generation) return false;
     if (res && res.body && res.body.retval) {
+      state.confirmed = voteType;
+      state.hasVoted = true;
       //  No immediate refetch: a post's count lives in mMeta.mServiceString,
       //  retallied by the core's background pass -- one board per ~15 s tick,
       //  landing asynchronously -- so an immediate getBoardContent returns
@@ -391,12 +426,36 @@ async function voteForPost(postGrpId, postMsgId, voteType, voterId = null) {
       const baseline = entry && entry.post
         ? { up: Number(entry.post.mUpVotes || 0), down: Number(entry.post.mDownVotes || 0) }
         : null;
+      const post = entry?.post || entry;
+      if (post) {
+        post.mHaveVoted = true;
+        if (!post.mMeta) post.mMeta = {};
+        post.mMeta.mMsgStatus = (Number(post.mMeta.mMsgStatus || 0) & ~POST_VOTE_MASK)
+          | (voteType === GXS_VOTE_UP ? POST_VOTE_UP : POST_VOTE_DOWN);
+      }
       if (baseline) refetchPostAfterRetally(postGrpId, postMsgId, baseline);
       m.redraw();
       return true;
     }
+    const error = res?.body?.errorMessage || res?.body?.error_message || '';
+    if (/post has already been voted/i.test(error)) {
+      state.hasVoted = true;
+      const refreshed = await requestBoardContent('/rsPosted/getBoardContent', {
+        boardId: postGrpId, contentsIds: [postMsgId],
+      });
+      if (rs.loginKey.generation !== generation) return false;
+      const post = refreshed?.body?.retval && (refreshed.body.posts || refreshed.body.postList || [])[0];
+      if (post) {
+        if (!Data.Posts[postGrpId]) Data.Posts[postGrpId] = {};
+        Data.Posts[postGrpId][postMsgId] = { post, isSearched: true };
+        getPostVoteState(postGrpId, postMsgId);
+      }
+    }
   } catch (e) {
     console.error('voteForPost error:', e);
+  } finally {
+    state.pending = null;
+    m.redraw();
   }
   return false;
 }
@@ -432,6 +491,7 @@ module.exports = {
   SearchBar,
   popupmessage,
   voteForPost,
+  getPostVoteState,
   voteForComment,
   plainText,
   GXS_VOTE_UP,

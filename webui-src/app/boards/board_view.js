@@ -626,6 +626,8 @@ function PostView() {
       };
       const postUpVotes = numberValue(p.mUpVotes !== undefined ? p.mUpVotes : meta.mUpVotes);
       const postDownVotes = numberValue(p.mDownVotes !== undefined ? p.mDownVotes : meta.mDownVotes);
+      const voteState = util.getPostVoteState(forumId, msgId, p);
+      const voteDisabled = !voteIdentity || postVoteSubmitting || Boolean(voteState.pending || voteState.hasVoted);
 
       //  The kanban resolver knows every shape a board image arrives in; the
       //  two explicit fields below are the fallback for posts it cannot read.
@@ -691,9 +693,13 @@ function PostView() {
                 : m('option', { value: '' }, 'Loading identities…')),
             ]),
             m('.board-post-voting__buttons', [
-              m('button[type=button][title=Upvote post]', {
-                disabled: !voteIdentity || postVoteSubmitting,
+              m('button.board-post-vote--up[type=button]', {
+                title: voteState.hasVoted ? 'Already voted on this node' : 'Upvote post',
+                'aria-label': 'Upvote post',
+                'aria-pressed': String(voteState.confirmed === util.GXS_VOTE_UP),
+                disabled: voteDisabled,
                 onclick: async () => {
+                  if (voteDisabled) return;
                   postVoteSubmitting = true;
                   m.redraw();
                   //  The bump is what the reader sees: the core only retallies
@@ -705,9 +711,13 @@ function PostView() {
                 },
               }, [icon('arrow-up'), ` ${postUpVotes}`]),
               m('span.board-post-voting__score', postUpVotes - postDownVotes),
-              m('button[type=button][title=Downvote post]', {
-                disabled: !voteIdentity || postVoteSubmitting,
+              m('button.board-post-vote--down[type=button]', {
+                title: voteState.hasVoted ? 'Already voted on this node' : 'Downvote post',
+                'aria-label': 'Downvote post',
+                'aria-pressed': String(voteState.confirmed === util.GXS_VOTE_DOWN),
+                disabled: voteDisabled,
                 onclick: async () => {
+                  if (voteDisabled) return;
                   postVoteSubmitting = true;
                   m.redraw();
                   const voted = await util.voteForPost(forumId, msgId, util.GXS_VOTE_DOWN, voteIdentity);

@@ -138,6 +138,9 @@ channels. `--select-chevron` supplies a theme-specific SVG for select controls.
 - Compact board post thumbnails use `--board-thumbnail-width` with a 16:9 box
   on desktop and mobile, vertically centered within each post row.
   Group logos keep the separate square `--group-logo` sizing.
+- Board post votes use Core's `mMeta.mMsgStatus` vote flags and `mHaveVoted`,
+  not the score or a browser preference. Core allows one vote per post per node;
+  changing the publishing identity does not allow another vote.
 - Icons: use `icon()` with names from `webui-src/make-src/icons.js`. It builds
   the Phosphor sprite. Label icon-only controls; decorative icons stay hidden
   from assistive technology.

@@ -206,6 +206,22 @@
 .board-post-voting__buttons button { min-width: 52px; padding: .3rem .55rem; box-shadow: none; }
 .board-post-voting__score { min-width: 2rem; color: var(--ink); font-weight: var(--w-label); text-align: center; }
 
+.board-post-voting__buttons button[aria-pressed='true'] {
+  opacity: 1;
+
+  &.board-post-vote--up {
+    color: var(--up-ink);
+    background: var(--up-bg);
+    border-color: var(--up-line);
+  }
+
+  &.board-post-vote--down {
+    color: var(--down-ink);
+    background: var(--down-bg);
+    border-color: var(--down-line);
+  }
+}
+
 @media (max-width: 560px) {
   .board-post-voting { align-items: stretch; flex-direction: column; }
   .board-post-voting__identity select { flex: 1; min-width: 0; max-width: none; }

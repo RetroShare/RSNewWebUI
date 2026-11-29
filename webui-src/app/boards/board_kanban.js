@@ -7,7 +7,6 @@ const preferences = require('preferences');
 const toast = require('toast');
 
 const PAGE_SIZE = 25;
-const postVotes = new Map();
 
 function numberValue(value) {
   if (value && typeof value === 'object' && value.xint64 !== undefined) value = value.xint64;
@@ -271,29 +270,20 @@ function BoardCard() {
           : (meta.mChildCount !== undefined ? meta.mChildCount : 0));
 
       const msgId = item.msgId || item.mMsgId || (item.key ? item.key : null);
-      const voteKey = JSON.stringify([forumId, msgId, voterId]);
-      const voteState = postVotes.get(voteKey) || {};
-      const voteDisabled = !voterId || !forumId || !msgId || Boolean(voteState.pending || voteState.confirmed);
+      const voteState = util.getPostVoteState(forumId, msgId, post);
+      const voteDisabled = !voterId || !forumId || !msgId || Boolean(voteState.pending || voteState.hasVoted);
 
       const castVote = async (event, voteType) => {
         event.stopPropagation();
-        if (voteDisabled || postVotes.get(voteKey)?.pending || postVotes.get(voteKey)?.confirmed) return;
-        const state = { pending: voteType };
-        postVotes.set(voteKey, state);
-        m.redraw();
-        try {
-          const voted = await util.voteForPost(forumId, msgId, voteType, voterId);
-          if (!voted) {
-            toast.error('Your vote could not be saved. It may already have been cast.');
-            return;
-          }
-          const field = voteType === util.GXS_VOTE_UP ? 'mUpVotes' : 'mDownVotes';
-          post[field] = (voteType === util.GXS_VOTE_UP ? upVotes : downVotes) + 1;
-          state.confirmed = voteType;
-        } finally {
-          state.pending = null;
-          m.redraw();
+        if (voteDisabled) return;
+        const voted = await util.voteForPost(forumId, msgId, voteType, voterId);
+        if (!voted) {
+          if (!voteState.hasVoted) toast.error('Your vote could not be saved. Please try again.');
+          return;
         }
+        const field = voteType === util.GXS_VOTE_UP ? 'mUpVotes' : 'mDownVotes';
+        post[field] = (voteType === util.GXS_VOTE_UP ? upVotes : downVotes) + 1;
+        m.redraw();
       };
 
       return m(
@@ -416,7 +406,7 @@ function BoardCard() {
                     'aria-label': 'Upvote',
                     'aria-pressed': String(voteState.confirmed === util.GXS_VOTE_UP),
                     title: !voterId ? 'Select a voter identity first'
-                      : voteState.pending ? 'Saving vote…' : voteState.confirmed ? 'Vote recorded for this identity' : 'Upvote',
+                      : voteState.pending ? 'Saving vote…' : voteState.hasVoted ? 'Already voted on this node' : 'Upvote',
                     onclick: (event) => castVote(event, util.GXS_VOTE_UP),
                   },
                   [voteState.pending === util.GXS_VOTE_UP ? icon('spinner', { spin: true }) : icon('arrow-up')]
@@ -429,7 +419,7 @@ function BoardCard() {
                     'aria-label': 'Downvote',
                     'aria-pressed': String(voteState.confirmed === util.GXS_VOTE_DOWN),
                     title: !voterId ? 'Select a voter identity first'
-                      : voteState.pending ? 'Saving vote…' : voteState.confirmed ? 'Vote recorded for this identity' : 'Downvote',
+                      : voteState.pending ? 'Saving vote…' : voteState.hasVoted ? 'Already voted on this node' : 'Downvote',
                     onclick: (event) => castVote(event, util.GXS_VOTE_DOWN),
                   },
                   [voteState.pending === util.GXS_VOTE_DOWN ? icon('spinner', { spin: true }) : icon('arrow-down')]
