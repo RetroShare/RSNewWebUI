@@ -74,6 +74,7 @@ const Messages = {
     }
   },
   load() {
+    util.loadTagTypes();
     rs.rsJsonApiRequest('/rsMail/getMessageSummaries', { box: util.BOX_ALL }, (data) => {
       if (data && data.msgList) {
         Messages.all = data.msgList;

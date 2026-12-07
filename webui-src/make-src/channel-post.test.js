@@ -20,6 +20,7 @@ function setup() {
   });
   const modules = {
     mithril: m,
+    rich_text: { RichText: { view() {} } },
     widgets,
     'channels/channels_util': util,
     rswebui: { formatBytes: String, rsJsonApiRequest: async (path, data) => { requests.push({ path, data }); return { body: {} }; } },

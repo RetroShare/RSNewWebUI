@@ -88,6 +88,10 @@ npm ci
 - Everything in `webui/` is build output. Do not edit those files by hand.
 - `webui-src/app/mithril.js` contains Mithril 2.3.8. Change it only when
   intentionally upgrading Mithril.
+- `webui-src/app/dompurify.js` is generated from the pinned DOMPurify package.
+  Run `npm run vendor` after updating it; include the generated module. Its
+  upstream notices and MPL license/source links remain in the bundle, including
+  npm-free builds. No separate license-text asset is generated.
 
 ### Normal development commands
 
@@ -96,6 +100,7 @@ Run these commands from `webui-src/`:
 ```sh
 npm run build
 npm run lint
+npm test
 ```
 
 `npm run build` compiles the SCSS and creates the complete `webui/` directory.
@@ -104,6 +109,31 @@ It automatically uses `build.bat` on Windows and `build.sh` on macOS or Linux.
 `npm run lint` checks the source files and does not require `webui/` to exist.
 
 See [the design system](docs/design-system.md) for UI conventions and themes.
+See [the engineering audit and progress](docs/engineering-progress.md) for
+architecture, prioritized issues, verification results and remaining work.
+
+### Browser regression checks
+
+Build first, then run the checked-in browser suite with an installed Chromium or
+Chrome executable (Node 24+; no browser automation package is needed):
+
+```sh
+CHROMIUM_EXECUTABLE=/path/to/chromium npm run test:browser
+```
+
+The suite serves strict local API fixtures and exercises the production entry
+and router, rich-text security, mail races and failed/duplicate writes, draft
+recipient preservation, keyboard/touch selection, native history dialogs and
+light/dark narrow/wide layouts. It does not replace validation against Core.
+CI runs unit tests, lint, build, browser checks and generated-file drift checks.
+`npm run size` reports raw/gzip build sizes; these are not Core Web Vitals.
+
+Mail supports native file attachments, embedded images and RetroShare file links.
+The paperclip uploads browser files using Core's `uploadFileChunk` and
+`cancelFileUpload` APIs (a separate libretroshare change). Older Core versions
+show an upgrade/retry error. Existing draft and forwarded attachments are kept.
+Completed uploads are shared for 30 days and remain in the profile's `uploads/`
+folder until removed. The node must remain online to serve recipients' downloads.
 
 To rebuild CSS whenever an SCSS file changes, run:
 
@@ -168,10 +198,11 @@ sh make-src/build.sh "" styles.css
 
 1. Run `npm run build`.
 2. Run `npm run lint`.
-3. Point RetroShare's **Web interface directory** to this repository's
+3. Run `npm test` and `npm run test:browser` (with `CHROMIUM_EXECUTABLE` set).
+4. Point RetroShare's **Web interface directory** to this repository's
    `webui/` directory.
-4. Manually test the screens you changed.
-5. If you changed SCSS, include the regenerated `webui-src/styles.css`.
+5. Manually test the screens you changed.
+6. If you changed SCSS, include the regenerated `webui-src/styles.css`.
 
 There is no separate formatting command.
 

@@ -62,6 +62,8 @@ const Layout = {
 module.exports = {
   view: (vnode) => {
     const tab = vnode.attrs.tab;
-    return m(Layout, m(sections[tab]));
+    return m(Layout, Object.prototype.hasOwnProperty.call(sections, tab)
+      ? m(sections[tab])
+      : m(widget.SectionNotFound, { href: '/files/files', label: 'Files' }));
   },
 };

@@ -1,4 +1,5 @@
 const m = require('mithril');
+const { RichText, escapeText: escapeHtml } = require('rich_text');
 const { nestedRows } = require('table_branch');
 const select = require('select');
 const motion = require('motion');
@@ -174,13 +175,6 @@ const AddThread = () => {
   let closed = false;
   const attachments = [];
   const inlineImages = [];
-
-  const escapeHtml = (value) => String(value || '')
-    .replace(/&/g, '&amp;')
-    .replace(/</g, '&lt;')
-    .replace(/>/g, '&gt;')
-    .replace(/"/g, '&quot;')
-    .replace(/'/g, '&#039;');
 
   const formatSize = (bytes) => {
     if (bytes < 1024) return `${bytes} B`;
@@ -663,7 +657,7 @@ const ThreadReader = () => ({
       m('h4.forum-reader__title', meta.mMsgName),
       m('.forum-reader__body.forum-post-content', [
         struct.thread.mMsg !== null
-          ? m.trust(struct.thread.mMsg)
+          ? m(RichText, { html: struct.thread.mMsg })
           : (loadPostContent(forumId, msgId), m('p', 'Loading content...')),
       ]),
     ]);

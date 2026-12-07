@@ -1,5 +1,7 @@
 const m = require('mithril');
+const { RichText, escapeText } = require('rich_text');
 const rs = require('rswebui');
+const { fileInfo } = require('files/file_upload');
 const mailApi = require('mail/mail_api');
 const util = require('files/files_util');
 const widget = require('widgets');
@@ -139,6 +141,7 @@ const MailHoverState = {
 };
 
 const messageUpdateListeners = [];
+const pendingMessageFlags = new Set();
 function onMessageUpdated(callback) {
   if (typeof callback === 'function') messageUpdateListeners.push(callback);
 }
@@ -147,28 +150,41 @@ function triggerMessageUpdated(msgId, flag, isSet) {
     try {
       cb(msgId, flag, isSet);
     } catch (e) {
-      /* ignore */
+      console.error('Mail update listener failed:', e);
     }
   });
 }
 
-function markMessageRead(msgId, onDone) {
-  if (!msgId) return;
-  if (MessageCache[msgId] && MessageCache[msgId].msgflags !== undefined) {
-    MessageCache[msgId].msgflags &= ~(RS_MSG_NEW | RS_MSG_UNREAD_BY_USER);
+async function changeMessageFlag(msgId, flag, enabled, targets = []) {
+  if (!msgId || pendingMessageFlags.has(msgId)) return false;
+  pendingMessageFlags.add(msgId);
+  try {
+    const ok = flag === RS_MSG_STAR ? await mailApi.setStar(msgId, enabled)
+      : flag === RS_MSG_SPAM ? await mailApi.setSpam(msgId, enabled)
+      : await mailApi.markUnread(msgId, enabled);
+    if (!ok) { toast.error('Could not update the message. Try again.'); return false; }
+    const mask = flag === RS_MSG_NEW ? RS_MSG_NEW | RS_MSG_UNREAD_BY_USER : flag;
+    [MessageCache[msgId], ...targets].forEach((message) => {
+      if (!message || message.msgId !== msgId) return;
+      if (enabled) message.msgflags |= mask;
+      else message.msgflags &= ~mask;
+    });
+    triggerMessageUpdated(msgId, flag, enabled);
+    return true;
+  } catch (error) {
+    console.error('Could not update message:', error);
+    toast.error('Could not update the message. Try again.');
+    return false;
+  } finally {
+    pendingMessageFlags.delete(msgId);
+    m.redraw();
   }
-  triggerMessageUpdated(msgId, RS_MSG_NEW, false);
-  rs.rsJsonApiRequest(
-    '/rsMail/MessageRead',
-    { msgId, unreadByUser: false },
-    (data, success) => {
-      if (MessageCache[msgId] && MessageCache[msgId].msgflags !== undefined) {
-        MessageCache[msgId].msgflags &= ~(RS_MSG_NEW | RS_MSG_UNREAD_BY_USER);
-      }
-      triggerMessageUpdated(msgId, RS_MSG_NEW, false);
-      if (onDone) onDone(Boolean(success && (!data || data.retval !== false)));
-    }
-  );
+}
+
+async function markMessageRead(msgId, onDone) {
+  const ok = await changeMessageFlag(msgId, RS_MSG_NEW, false);
+  if (onDone) onDone(ok);
+  return ok;
 }
 
 function renderMailUserTooltip() {
@@ -186,6 +202,8 @@ function renderMailUserTooltip() {
 }
 
 const tagTypesCache = {};
+let tagTypesLoaded = false;
+let tagTypesInFlight = false;
 const defaultTagTypes = {
   1: { name: 'Important', color: '#ef4444' },
   2: { name: 'Work', color: '#f97316' },
@@ -199,10 +217,14 @@ function getTagDetails(tagId) {
 }
 
 function loadTagTypes() {
+  if (!rs.loginKey.isVerified || tagTypesLoaded || tagTypesInFlight) return;
+  tagTypesInFlight = true;
   //  The callback form hands the response BODY to the callback; reading
   //  res.body here found nothing, and every tag showed as "Tag <id>" in grey.
-  rs.rsJsonApiRequest('/rsMail/getMessageTagTypes', {}, (res) => {
-    if (res && res.tags && res.tags.types) {
+  rs.rsJsonApiRequest('/rsMail/getMessageTagTypes', {}, (res, success) => {
+    tagTypesInFlight = false;
+    if (success && Array.isArray(res?.tags?.types)) {
+      tagTypesLoaded = true;
       res.tags.types.forEach((tag) => {
         tagTypesCache[tag.key] = {
           name: tag.value.first,
@@ -212,7 +234,6 @@ function loadTagTypes() {
     }
   });
 }
-loadTagTypes();
 
 const MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
 
@@ -276,13 +297,11 @@ const MessageSummary = () => {
   let isStarred = false;
   let isSpam = false;
   let fromUserInfo;
-  function starMessage(e) {
-    isStarred = !isStarred;
-    rs.rsJsonApiRequest('/rsMail/MessageStar', { msgId: details.msgId, mark: isStarred });
-    triggerMessageUpdated(details.msgId, RS_MSG_STAR, isStarred);
-    // Stop event bubbling, both functions for supporting IE & FF
+  async function starMessage(e) {
     e.stopImmediatePropagation();
     e.preventDefault();
+    const next = !isStarred;
+    if (await changeMessageFlag(details.msgId, RS_MSG_STAR, next, [details])) isStarred = next;
   }
   return {
     oninit: (v) => {
@@ -321,26 +340,12 @@ const MessageSummary = () => {
     },
     view: (v) => {
       const spamActive = isSpam || Boolean((details.msgflags || v.attrs.details.msgflags) & RS_MSG_SPAM);
-      function spamMessage(e) {
-        isSpam = !spamActive;
-        const targetId = details.msgId || (v.attrs.details && v.attrs.details.msgId);
-        if (details.msgflags !== undefined) {
-          if (isSpam) details.msgflags |= RS_MSG_SPAM;
-          else details.msgflags &= ~RS_MSG_SPAM;
-        }
-        if (v.attrs.details && v.attrs.details.msgflags !== undefined) {
-          if (isSpam) v.attrs.details.msgflags |= RS_MSG_SPAM;
-          else v.attrs.details.msgflags &= ~RS_MSG_SPAM;
-        }
-        if (MessageCache[targetId]) {
-          if (isSpam) MessageCache[targetId].msgflags |= RS_MSG_SPAM;
-          else MessageCache[targetId].msgflags &= ~RS_MSG_SPAM;
-        }
-        rs.rsJsonApiRequest('/rsMail/MessageJunk', { msgId: targetId, mark: isSpam });
-        triggerMessageUpdated(targetId, RS_MSG_SPAM, isSpam);
+      async function spamMessage(e) {
         e.stopImmediatePropagation();
         e.preventDefault();
-        m.redraw();
+        const next = !spamActive;
+        const targetId = details.msgId || (v.attrs.details && v.attrs.details.msgId);
+        if (await changeMessageFlag(targetId, RS_MSG_SPAM, next, [details, v.attrs.details])) isSpam = next;
       }
 
       const summaryMsg = v.attrs.details;
@@ -389,12 +394,13 @@ const MessageSummary = () => {
           //  broken -- so the header and the cells key off the same folder.
           !hideJudgements && m(
             'td.cell-star',
-            isDraft ? null : m(`input.star-check[type=checkbox][id=msg-${v.attrs.details.msgId}]`, { checked: isStarred }),
-            // Use label with  [for] to manipulate hidden checkbox
             isDraft ? null : m(
-              `label.star-check[for=msg-${v.attrs.details.msgId}]`,
+              'button.star-check.is-glyph[type=button]',
               {
                 onclick: starMessage,
+                disabled: pendingMessageFlags.has(summaryMsg.msgId),
+                'aria-label': isStarred ? 'Unstar message' : 'Star message',
+                'aria-pressed': String(isStarred),
                 class: (details.msgflags & 0xf00) === RS_MSG_STAR ? 'starred' : 'unstarred',
               },
               icon((details.msgflags & 0xf00) === RS_MSG_STAR ? 'star-fill' : 'star')
@@ -453,6 +459,7 @@ const MessageSummary = () => {
               'button.spam-btn[type=button]',
               {
                 onclick: spamMessage,
+                disabled: pendingMessageFlags.has(summaryMsg.msgId),
                 class: spamActive ? 'spammed' : '',
                 title: spamActive ? 'Mark as not spam' : 'Mark as spam',
               },
@@ -586,28 +593,15 @@ const MessageCard = () => {
                   'button.mail-card-spam-btn[type=button]',
                   {
                     class: isSpam ? 'spammed' : '',
+                    disabled: pendingMessageFlags.has(msg.msgId),
                     title: isSpam ? 'Mark as not spam' : 'Mark as spam',
                     'aria-label': isSpam ? 'Mark as not spam' : 'Mark as spam',
                     'aria-pressed': String(isSpam),
-                    onclick: (e) => {
+                    onclick: async (e) => {
                       e.stopPropagation();
                       e.preventDefault();
                       const next = !isSpam;
-                      if (details.msgflags !== undefined) {
-                        if (next) details.msgflags |= RS_MSG_SPAM;
-                        else details.msgflags &= ~RS_MSG_SPAM;
-                      }
-                      if (msg.msgflags !== undefined) {
-                        if (next) msg.msgflags |= RS_MSG_SPAM;
-                        else msg.msgflags &= ~RS_MSG_SPAM;
-                      }
-                      if (MessageCache[msg.msgId]) {
-                        if (next) MessageCache[msg.msgId].msgflags |= RS_MSG_SPAM;
-                        else MessageCache[msg.msgId].msgflags &= ~RS_MSG_SPAM;
-                      }
-                      rs.rsJsonApiRequest('/rsMail/MessageJunk', { msgId: msg.msgId, mark: next });
-                      triggerMessageUpdated(msg.msgId, RS_MSG_SPAM, next);
-                      m.redraw();
+                      await changeMessageFlag(msg.msgId, RS_MSG_SPAM, next, [details, msg]);
                     },
                   },
                   icon(isSpam ? 'fire-fill' : 'fire')
@@ -616,28 +610,15 @@ const MessageCard = () => {
                   'button.mail-card-star-btn[type=button]',
                   {
                     class: isStarred ? 'starred' : '',
+                    disabled: pendingMessageFlags.has(msg.msgId),
                     title: isStarred ? 'Unstar' : 'Star',
                     'aria-label': isStarred ? 'Unstar message' : 'Star message',
                     'aria-pressed': String(isStarred),
-                    onclick: (e) => {
+                    onclick: async (e) => {
                       e.stopPropagation();
                       e.preventDefault();
                       const next = !isStarred;
-                      rs.rsJsonApiRequest('/rsMail/MessageStar', { msgId: msg.msgId, mark: next });
-                      if (details.msgflags !== undefined) {
-                        if (next) details.msgflags |= RS_MSG_STAR;
-                        else details.msgflags &= ~RS_MSG_STAR;
-                      }
-                      if (msg.msgflags !== undefined) {
-                        if (next) msg.msgflags |= RS_MSG_STAR;
-                        else msg.msgflags &= ~RS_MSG_STAR;
-                      }
-                      if (MessageCache[msg.msgId]) {
-                        if (next) MessageCache[msg.msgId].msgflags |= RS_MSG_STAR;
-                        else MessageCache[msg.msgId].msgflags &= ~RS_MSG_STAR;
-                      }
-                      triggerMessageUpdated(msg.msgId, RS_MSG_STAR, next);
-                      m.redraw();
+                      await changeMessageFlag(msg.msgId, RS_MSG_STAR, next, [details, msg]);
                     },
                   },
                   icon(isStarred ? 'star-fill' : 'star')
@@ -668,16 +649,20 @@ const MessageCard = () => {
 };
 
 const AttachmentSection = () => {
-  function handleAttachmentDownload(item) {
-    const { fname: fileName, hash, size } = item;
-    const xstr64 = typeof size === 'object' ? size.xstr64 : String(size);
-    const flags = util.RS_FILE_REQ_ANONYMOUS_ROUTING;
-    rs.rsJsonApiRequest(
-      '/rsFiles/FileRequest',
-      { fileName, hash, flags, size: { xstr64 } },
-      (status) =>
-        toast.info(`File is ${status.retval ? 'being' : 'already'} downloaded!`)
-    ).catch((error) => { });
+  const pending = new Set();
+  async function handleAttachmentDownload(item) {
+    if (pending.has(item.hash)) return;
+    pending.add(item.hash);
+    try {
+      const info = fileInfo(item);
+      const response = await rs.rsJsonApiRequest('/rsFiles/FileRequest', {
+        fileName: info.fname, hash: info.hash, size: info.size, flags: util.RS_FILE_REQ_ANONYMOUS_ROUTING,
+      });
+      toast.result(response?.status === 200 && response.body?.retval === true, 'Attachment download started', 'Could not start this attachment download');
+    } catch (error) {
+      console.error('Attachment download failed:', error);
+      toast.error('Could not start this attachment download');
+    } finally { pending.delete(item.hash); m.redraw(); }
   }
   return {
     view: (v) =>
@@ -691,7 +676,7 @@ const AttachmentSection = () => {
               m('.attachment-size', humanReadableSize(fileSizeNum)),
             ]),
             m('button.btn-attachment-download.is-primary',
-              { onclick: () => handleAttachmentDownload(file) },
+              { onclick: () => handleAttachmentDownload(file), disabled: pending.has(file.hash) },
               [icon('download'), m('span.btn-text', ' Download')]
             ),
           ]);
@@ -729,6 +714,11 @@ const MessageView = () => {
   let isStarred = false;
   let isSpam = false;
   let currentMsgId = null;
+  let active = true;
+  let readVersion = 0;
+  let loading = false;
+  let loadError = '';
+  let actionPending = false;
 
   function setShowCompose(bool) {
     showCompose = bool;
@@ -750,9 +740,14 @@ const MessageView = () => {
     msgflags: 0,
   };
 
-  function loadMail(msgId) {
+  async function loadMail(msgId) {
     if (!msgId) return;
+    const version = ++readVersion;
+    const isCurrent = () => active && version === readVersion;
     currentMsgId = msgId;
+    loading = true;
+    loadError = '';
+    showCompose = false;
     MailData.msgId = msgId;
     MailData.files = [];
     MailData.toList = {};
@@ -766,122 +761,126 @@ const MessageView = () => {
     MailData.msgtags = [];
     MailData.msgflags = 0;
 
-    markMessageRead(msgId);
+    try {
+      const msgDetails = await mailApi.readMessage(msgId);
+      if (!isCurrent()) return;
+      MessageCache[msgId] = msgDetails;
+      MailData.msgId = msgId;
+      MailData.sender = msgDetails.from;
+      MailData.subject = subjectOf(msgDetails.title);
+      MailData.timeStamp = msgDetails.ts;
+      MailData.msgtags = msgDetails.msgtags || [];
+      MailData.msgflags = msgDetails.msgflags || 0;
+      isStarred = (msgDetails.msgflags & 0xf00) === RS_MSG_STAR;
+      isSpam = Boolean(msgDetails.msgflags & RS_MSG_SPAM);
 
-    rs.rsJsonApiRequest('/rsMail/getMessage', { msgId }).then(async (res) => {
-      if (res && res.body && res.body.retval) {
-        const msgDetails = res.body.msg;
-        msgDetails.msgflags &= ~(RS_MSG_NEW | RS_MSG_UNREAD_BY_USER);
-        MessageCache[msgId] = msgDetails;
-        MailData.msgId = msgDetails.msgId;
-        MailData.sender = msgDetails.from;
-        MailData.subject = subjectOf(msgDetails.title);
-        MailData.timeStamp = msgDetails.ts;
-        MailData.msgtags = msgDetails.msgtags || (MessageCache[msgId] && MessageCache[msgId].msgtags) || [];
-        MailData.msgflags = msgDetails.msgflags || 0;
-        isStarred = (msgDetails.msgflags & 0xf00) === RS_MSG_STAR;
-        isSpam = Boolean(msgDetails.msgflags & RS_MSG_SPAM);
+      MailData.files = (msgDetails.files || []).map((file) => ({ ...file, from: msgDetails.from, ts: msgDetails.ts }));
+      const message = String(msgDetails.msg ?? '');
+      MailData.message = /<\/*[a-z][^>]+?>/gi.test(message)
+        ? message
+        : `<p>${escapeText(message).replace(/\r\n?|\n/g, '<br>')}</p>`;
 
-        MailData.files = [];
-        (msgDetails.files || []).forEach((element) =>
-          MailData.files.push({ ...element, from: msgDetails.from, ts: msgDetails.ts })
-        );
-
-        MailData.message = /<\/*[a-z][^>]+?>/gi.test(msgDetails.msg)
-          ? msgDetails.msg
-          : `<p style="white-space: pre-wrap; word-break: break-word; font-family: inherit;">${msgDetails.msg}</p>`;
-
-        MailData.recipients = msgDetails.destinations || [];
-        MailData.recipients.forEach((destDetail) => {
-          const { _addr_string: addrString, _mode: mode } = destDetail;
-          if (mode === MSG_ADDRESS_MODE_TO && !MailData.toList[addrString]) {
-            MailData.toList[addrString] = destDetail;
-          } else if (mode === MSG_ADDRESS_MODE_CC && !MailData.ccList[addrString]) {
-            MailData.ccList[addrString] = destDetail;
-          } else if (mode === MSG_ADDRESS_MODE_BCC && !MailData.bccList[addrString]) {
-            MailData.bccList[addrString] = destDetail;
-          }
-          if (addrString && !UserNicknamesCache[addrString]) {
-            rs.rsJsonApiRequest('/rsIdentity/getIdDetails', { id: addrString }, (data) => {
-              if (data?.details) {
-                UserNicknamesCache[addrString] = data.details.mNickname || '';
-                MailGxsDetailsCache[addrString] = data.details;
-                m.redraw();
-              }
-            });
-          }
-        });
-
-        if (MailData.sender?._addr_string) {
-          const sAddr = MailData.sender._addr_string;
-          rs.rsJsonApiRequest('/rsIdentity/getIdDetails', { id: sAddr }, (data) => {
+      MailData.recipients = msgDetails.destinations || [];
+      MailData.recipients.forEach((destDetail) => {
+        const { _addr_string: addrString, _mode: mode } = destDetail;
+        if (mode === MSG_ADDRESS_MODE_TO && !MailData.toList[addrString]) {
+          MailData.toList[addrString] = destDetail;
+        } else if (mode === MSG_ADDRESS_MODE_CC && !MailData.ccList[addrString]) {
+          MailData.ccList[addrString] = destDetail;
+        } else if (mode === MSG_ADDRESS_MODE_BCC && !MailData.bccList[addrString]) {
+          MailData.bccList[addrString] = destDetail;
+        }
+        if (addrString && !UserNicknamesCache[addrString]) {
+          rs.rsJsonApiRequest('/rsIdentity/getIdDetails', { id: addrString }, (data) => {
             if (data?.details) {
-              MailData.avatar = data.details.mAvatar;
-              UserNicknamesCache[sAddr] = data.details.mNickname || '';
-              MailGxsDetailsCache[sAddr] = data.details;
+              UserNicknamesCache[addrString] = data.details.mNickname || '';
+              MailGxsDetailsCache[addrString] = data.details;
               m.redraw();
             }
           });
         }
+      });
+
+      if (MailData.sender?._addr_string) {
+        const sAddr = MailData.sender._addr_string;
+        rs.rsJsonApiRequest('/rsIdentity/getIdDetails', { id: sAddr }, (data) => {
+          if (isCurrent() && data?.details) {
+            MailData.avatar = data.details.mAvatar;
+            UserNicknamesCache[sAddr] = data.details.mNickname || '';
+            MailGxsDetailsCache[sAddr] = data.details;
+            m.redraw();
+          }
+        });
+      }
+      markMessageRead(msgId);
+    } catch (error) {
+      if (isCurrent()) loadError = error.message || 'Could not load this message. Try again.';
+    } finally {
+      if (isCurrent()) {
+        loading = false;
         m.redraw();
       }
-    });
+    }
   }
 
-  function toggleStar() {
-    isStarred = !isStarred;
-    rs.rsJsonApiRequest('/rsMail/MessageStar', { msgId: MailData.msgId, mark: isStarred }, () => {
-      if (MessageCache[MailData.msgId]) {
-        if (isStarred) MessageCache[MailData.msgId].msgflags |= RS_MSG_STAR;
-        else MessageCache[MailData.msgId].msgflags &= ~RS_MSG_STAR;
+  async function runAction(msgId, request, apply, failure) {
+    if (!active || actionPending) return;
+    actionPending = true;
+    try {
+      if (!await request(msgId)) {
+        toast.error(failure);
+        return;
       }
-      triggerMessageUpdated(MailData.msgId, RS_MSG_STAR, isStarred);
+      apply(msgId, active && currentMsgId === msgId);
+    } catch (error) {
+      console.error(failure, error);
+      toast.error(failure);
+    } finally {
+      actionPending = false;
       m.redraw();
-    });
+    }
   }
 
-  function toggleSpam() {
-    isSpam = !isSpam;
-    rs.rsJsonApiRequest('/rsMail/MessageJunk', { msgId: MailData.msgId, mark: isSpam }, () => {
-      if (MessageCache[MailData.msgId]) {
-        if (isSpam) MessageCache[MailData.msgId].msgflags |= RS_MSG_SPAM;
-        else MessageCache[MailData.msgId].msgflags &= ~RS_MSG_SPAM;
-      }
-      triggerMessageUpdated(MailData.msgId, RS_MSG_SPAM, isSpam);
-      toast.info(isSpam ? 'Marked as spam' : 'Removed from spam');
-      m.redraw();
-    });
+  async function toggleStar() {
+    const id = MailData.msgId;
+    const next = !isStarred;
+    if (await changeMessageFlag(id, RS_MSG_STAR, next, [MailData]) && active && currentMsgId === id) isStarred = next;
   }
 
-  function markUnread() {
-    rs.rsJsonApiRequest('/rsMail/MessageRead', { msgId: MailData.msgId, unreadByUser: true }, () => {
-      if (MessageCache[MailData.msgId]) {
-        MessageCache[MailData.msgId].msgflags |= RS_MSG_UNREAD_BY_USER;
-      }
-      triggerMessageUpdated(MailData.msgId, RS_MSG_UNREAD_BY_USER, true);
-      toast.info('Marked as unread');
-      m.redraw();
-    });
+  async function toggleSpam() {
+    const id = MailData.msgId;
+    const next = !isSpam;
+    if (await changeMessageFlag(id, RS_MSG_SPAM, next, [MailData])) {
+      if (active && currentMsgId === id) isSpam = next;
+      toast.info(next ? 'Marked as spam' : 'Removed from spam');
+    }
   }
 
-  function deleteMail(vnode) {
-    mailApi.deleteMessage(MailData.msgId).then((ok) => {
-      toast.result(ok, 'Mail deleted.', 'Could not delete the mail.');
+  async function markUnread() {
+    if (await changeMessageFlag(MailData.msgId, RS_MSG_UNREAD_BY_USER, true, [MailData])) toast.info('Marked as unread');
+  }
+
+  function deleteMail(vnode, msgId) {
+    return runAction(msgId, mailApi.deleteMessage, (id, selected) => {
+      delete MessageCache[id];
+      toast.success('Mail deleted.');
+      if (!selected) return;
       if (vnode.attrs.onDeleted) {
-        vnode.attrs.onDeleted(MailData.msgId);
+        vnode.attrs.onDeleted(id);
       } else {
         m.route.set('/mail/:tab', { tab: m.route.param().tab || 'inbox' });
       }
-    });
+    }, 'Could not delete the mail.');
   }
 
   function confirmMailDelete(vnode) {
+    const msgId = MailData.msgId;
     widget.confirmMessage({
       title: 'Delete mail',
       message: 'This message will be removed from your node.',
       confirmLabel: 'Delete',
       danger: true,
-      onConfirm: () => deleteMail(vnode),
+      onConfirm: () => deleteMail(vnode, msgId),
     });
   }
 
@@ -889,12 +888,19 @@ const MessageView = () => {
     oninit: (v) => {
       loadMail(v.attrs.msgId);
     },
-    onupdate: (v) => {
+    onbeforeupdate: (v) => {
       if (v.attrs.msgId && v.attrs.msgId !== currentMsgId) {
         loadMail(v.attrs.msgId);
       }
     },
+    onremove: () => { active = false; readVersion++; },
     view: (v) => {
+      if (loading || loadError) return m('.widget', [
+        m(widget.PageHead, { title: 'Message', back: { onclick: () => v.attrs.onBack ? v.attrs.onBack() : m.route.set('/mail/inbox') } }),
+        m('.widget__body', loadError
+          ? m(widget.ListError, { message: loadError, onretry: () => loadMail(v.attrs.msgId) })
+          : m(widget.Loading, { label: 'Loading message…' })),
+      ]);
       const isDraft = isDraftMessage(MailData.msgflags);
       const senderAddr = isDraft
         ? draftSenderId(MailData.sender?._addr_string)
@@ -918,7 +924,7 @@ const MessageView = () => {
             //  A draft has not been sent, so there is nothing to reply to,
             //  forward, mark unread or flag as spam. Two actions apply to it:
             //  carry on writing, or throw it away.
-            m('.msg-view-nav__action', isDraft
+            m('fieldset.msg-view-nav__action', { disabled: actionPending || pendingMessageFlags.has(MailData.msgId), 'aria-label': 'Message actions' }, isDraft
               ? [
                   m('button.mail-action-btn.is-primary', {
                     title: 'Continue writing this draft',
@@ -1021,7 +1027,9 @@ const MessageView = () => {
               m('.msg-view__attachment-items', m(AttachmentSection, { files: MailData.files })),
             ]),
           m('.msg-view__body', [
-            m('.mail-body-container', m.trust(MailData.message || '<p class="mail-body-empty">(No message content)</p>')),
+            m('.mail-body-container', MailData.message
+              ? m(RichText, { html: MailData.message })
+              : m('p.mail-body-empty', '(No message content)')),
           ]),
           showCompose &&
             m(
@@ -1033,7 +1041,8 @@ const MessageView = () => {
                       msgType: composeType,
                       senderId: senderAddr,
                       recipientList: MailData.toList,
-                      ccList: MailData.ccList,
+                       ccList: MailData.ccList,
+                       bccList: composeType === 'draft' ? MailData.bccList : {},
                       //  The prefix depends on the ACTION, not on whatever
                       //  prefix the subject already has: forwarding "Re: X"
                       //  must send "Fwd: Re: X", not "Re: X".
@@ -1046,7 +1055,8 @@ const MessageView = () => {
                       timeStamp: new Date(MailData.timeStamp * 1000),
                       //  Only when resuming: saving then replaces this
                       //  draft instead of leaving a second copy behind.
-                      draftMsgId: composeType === 'draft' ? MailData.msgId : undefined,
+                       draftMsgId: composeType === 'draft' ? MailData.msgId : undefined,
+                       files: (composeType === 'draft' || composeType === 'forward') ? MailData.files : [],
                       setShowCompose,
                     })
                   : m('.widget', m('.widget__heading', m('h3', 'Sender is not known'))),
@@ -1377,6 +1387,7 @@ const SidebarQuickView = () => {
 };
 
 module.exports = {
+  loadTagTypes,
   MessageSummary,
   MessageCard,
   MessageView,

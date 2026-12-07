@@ -147,7 +147,7 @@ function calcRemainingTime(bytes, rate) {
   }
 }
 
-function fileAction(hash, action) {
+async function fileAction(hash, action) {
   const jsonParams = {
     hash,
     flags: 0,
@@ -169,7 +169,10 @@ function fileAction(hash, action) {
       console.error('Unknown action in Downloads.control()');
       return;
   }
-  rs.rsJsonApiRequest('/rsFiles/FileControl', jsonParams);
+  const response = await rs.rsJsonApiRequest('/rsFiles/FileControl', jsonParams);
+  const ok = response?.status === 200 && response.body?.retval === true;
+  if (!ok) toast.error('Could not change the transfer state');
+  return ok;
 }
 
 const ProgressBar = () => {
@@ -180,14 +183,25 @@ const ProgressBar = () => {
       //  to be 32px in the first place.
       m('.progress-bar-row', [
         m('.progress-bar-chunks',
-          v.attrs.chunksInfo.chunks.map((item) => m(`span.chunk[data-chunkVal=${item}]`))),
-        m('span.progress-bar-row__percent', `${v.attrs.rate.toFixed(1)}%`),
+          (Array.isArray(v.attrs.chunksInfo?.chunks) ? v.attrs.chunksInfo.chunks : []).map((item) => m('span.chunk', { 'data-chunkVal': item }))),
+        m('span.progress-bar-row__percent', Number.isFinite(v.attrs.rate) ? `${Math.max(0, Math.min(100, v.attrs.rate)).toFixed(1)}%` : '—'),
       ]),
   };
 };
 
 const File = () => {
   let chunkStrat;
+  let previousStrategy;
+  let pending = false;
+  async function runAction(request) {
+    if (pending) return;
+    pending = true;
+    try { await request(); }
+    catch (error) {
+      console.error('Transfer action failed:', error);
+      toast.error('Could not update the transfer');
+    } finally { pending = false; m.redraw(); }
+  }
   const chunkStrats = {
     // rstypes.h :: 366
     0: 'Sequential', // CHUNK_STRATEGY_SEQUENTIAL
@@ -195,10 +209,9 @@ const File = () => {
     2: 'Progressive', // CHUNK_STRATEGY_PROGRESSIVE
     3: 'Streaming', // CHUNK_STRATEGY_STREAMING
   };
-  function fileCancel(hash) {
-    rs.rsJsonApiRequest('/rsFiles/FileCancel', { hash }).then((res) =>
-      toast.info(`Download Cancel ${res ? 'Successful' : 'Failed'}`)
-    );
+  async function fileCancel(hash) {
+    const response = await rs.rsJsonApiRequest('/rsFiles/FileCancel', { hash });
+    toast.result(response?.status === 200 && response.body?.retval === true, 'Transfer cancelled', 'Could not cancel the transfer');
   }
   function cancelFileDownload(hash) {
     widget.confirmMessage({
@@ -207,28 +220,34 @@ const File = () => {
       cancelLabel: 'Keep downloading',
       confirmLabel: 'Cancel download',
       danger: true,
-      onConfirm: () => fileCancel(hash),
+      onConfirm: () => runAction(() => fileCancel(hash)),
     });
   }
   function actionButton(file, action) {
     return m(
       'button.is-icon',
-      { title: action, onclick: () => fileAction(file.hash, action) },
+      { title: action, 'aria-label': action, disabled: pending, onclick: () => runAction(() => fileAction(file.hash, action)) },
       icon(action === 'resume' ? 'play' : action)
     );
   }
 
   return {
-    oninit: async (v) => {
-      chunkStrat = await v.attrs.strategy;
+    oninit: (v) => {
+      previousStrategy = chunkStrat = v.attrs.strategy;
+    },
+    onbeforeupdate: (v) => {
+      if (v.attrs.strategy !== previousStrategy && !pending) previousStrategy = chunkStrat = v.attrs.strategy;
     },
     view: (v) => {
       const { info, direction, transferred, chunksInfo } = v.attrs;
       function changeChunkStrategy(e) {
-        chunkStrat = e.target.selectedIndex;
-        rs.rsJsonApiRequest('/rsFiles/setChunkStrategy', {
-          hash: info.hash,
-          newStrategy: chunkStrat,
+        const next = Number(e.target.value);
+        return runAction(async () => {
+          const response = await rs.rsJsonApiRequest('/rsFiles/setChunkStrategy', { hash: info.hash, newStrategy: next });
+          if (response?.status === 200 && response.body?.retval === true) {
+            chunkStrat = next;
+            v.attrs.onStrategyChange?.(next);
+          } else toast.error('Could not change the chunk strategy');
         });
       }
       return m('.file-view', { style: { display: info.isSearched ? 'block' : 'none' } }, [
@@ -240,7 +259,7 @@ const File = () => {
               //  Keyed by hash: one `chunkTag` id was shared by every row, so
               //  the label focused whichever select happened to render last.
               m(`label[for=chunk-${info.hash}]`, 'Chunk strategy'),
-              select(`select[id=chunk-${info.hash}]`, { value: chunkStrat, onchange: changeChunkStrategy }, [
+              select(`select[id=chunk-${info.hash}]`, { value: chunkStrat, onchange: changeChunkStrategy, disabled: pending }, [
                 Object.keys(chunkStrats).map((strat) =>
                   m('option', { value: strat }, chunkStrats[strat])
                 ),
@@ -252,7 +271,7 @@ const File = () => {
           m(
             '.file-view__body-progress',
             direction === 'down' &&
-            m(ProgressBar, { rate: (transferred / info.size.xint64) * 100, chunksInfo })
+            m(ProgressBar, { rate: info.size.xint64 > 0 ? (transferred / info.size.xint64) * 100 : info.downloadStatus === FT_STATE_COMPLETE ? 100 : undefined, chunksInfo })
           ),
           m('.file-view__body-details', [
             m('.file-view__body-details-stat', [
@@ -281,7 +300,7 @@ const File = () => {
                 actionButton(info, info.downloadStatus === FT_STATE_PAUSED ? 'resume' : 'pause'),
                 m(
                   'button.red.is-icon',
-                  { title: 'Cancel download', onclick: () => cancelFileDownload(info.hash) },
+                  { title: 'Cancel download', 'aria-label': 'Cancel download', disabled: pending, onclick: () => cancelFileDownload(info.hash) },
                   icon('times')
                 ),
               ]

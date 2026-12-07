@@ -133,6 +133,8 @@ channels. `--select-chevron` supplies a theme-specific SVG for select controls.
   for pills.
 - Controls: `--control` (30) and bare icon buttons `--glyph` (26), on desktop
   and mobile. `--touch` is for navigation and gesture areas, not all buttons.
+- History sheets use `--history-width` (780) and `--history-height` (85dvh),
+  clamped by the shared dialog's visual viewport.
 - `--virtual-row-estimate` seeds list scroll geometry until actual row heights
   are measured; it does not fix or enlarge the row height.
 - Compact board post thumbnails use `--board-thumbnail-width` with a 16:9 box
@@ -254,8 +256,10 @@ not all one generic row or modal; preserve the existing page-specific behavior.
 | `AppearanceControl` | `appearance_control.js`, `appearance.js` | Desktop status bar and mobile top strip |
 | `CommentsSection` | `comments.js`, `scss/components/_comments.scss` | Board/channel post comments |
 | `HistoryBrowserModal` | `people/people_history.js`, `scss/components/_history-browser.scss` | Network, People and room chat history |
+| Mail recipient field | `mail/mail_recipients.js`, `scss/pages/_mail.scss` | To/Cc/Bcc labels, native removal buttons and keyboard/touch choices in the shared popover |
 | Group table | `scss/components/_group-table.scss` | Board/channel/forum lists rendered by their `*_util.js` modules |
 | `TableLoading` / `ListError` | `widgets.js`, `scss/components/_group-table.scss` | Pending group lists and retryable loading failures |
+| `SectionNotFound` | `widgets.js` | Invalid Files, Boards, Channels and Forums sections; shared heading and recovery link |
 | `TableBranch` | `table_branch.js`, `scss/components/_table-branch.scss` | Animated file folders and nested forum replies |
 | `VirtualList` | `virtual_list.js`, `scss/components/_virtual-list.scss` | Network friends/conversations and People identities/conversations |
 | `select()` | `select.js`, `scss/components/_select.scss` | Settings, identity choices and list filters |
@@ -384,6 +388,40 @@ Use semantic roles rather than literal colors:
 
 Keep small text at WCAG AA contrast on its actual surface, including selected
 and sunken states. Do not rely only on color to communicate a state.
+
+## Untrusted rich text
+
+Mail, forum and channel bodies use `RichText` from `app/rich_text.js`. It keeps
+semantic HTML but removes scripts, forms, inline styles, event handlers and
+automatic remote resources. Only embedded base64 raster images load; blocked
+images have a readable alternative. Links retain HTTP(S), mail and RetroShare
+destinations. The composer uses the same policy for drafts, quotes and paste.
+Content images fit their container; wide tables and code scroll locally.
+
+The mail paperclip selects real browser files. `files/file_upload.js` uploads
+bounded binary chunks to Core and only marks an attachment ready after Core
+returns its hash, name and exact size. Failed uploads stay visible with Retry
+and Remove; Send/Save wait for every remaining file. Queued/in-progress files
+can be removed, cancelling their unfinished Core staging.
+
+Mail uses Core's native `sendMail.attachments` / `MessageToDraft.info.files`,
+not filenames inserted into the HTML body. Existing draft/forward attachments
+retain their references without uploading again. Inline raster images remain
+separate from file attachments. Uploads need the separate libretroshare upload
+API update; older Core versions show an actionable error, not fake success.
+
+Completed uploads are shared from the node for 30 days and kept on its disk
+until removed by the user. Removing a ready chip does not delete shared files
+that another draft or mail may still reference. Keep the node online for downloads.
+
+Mail Send/Save and transfer actions stay disabled while pending. Failed writes
+retain input and do not update local flags or announce success. Recipient choices
+support arrows/Home/End, Enter, Escape and touch; removal returns focus to the
+field. Room nicknames hash into existing readable text tokens (`--brand-deep`,
+status ink, body ink and `--reach-2-ink`), not fixed-lightness HSL colors.
+
+Do not pass peer HTML straight to `m.trust` or `innerHTML`. Inline presentation
+from older Qt messages is intentionally not part of the UI design system.
 
 ## Group thumbnails
 

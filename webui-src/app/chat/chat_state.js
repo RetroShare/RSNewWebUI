@@ -1,6 +1,7 @@
 const m = require('mithril');
 const rs = require('rswebui');
 const toast = require('toast');
+const NICKNAME_COLORS = ['--brand-deep', '--up-ink', '--warn-ink', '--down-ink', '--ink-body', '--reach-2-ink'];
 
 // **************** utility functions ********************
 
@@ -68,8 +69,7 @@ function getNicknameColor(id, name) {
   for (let i = 0; i < hashString.length; i++) {
     hash = hashString.charCodeAt(i) + ((hash << 5) - hash);
   }
-  const hue = Math.abs(hash) % 360;
-  return `hsl(${hue}, 75%, 35%)`;
+  return `var(${NICKNAME_COLORS[Math.abs(hash) % NICKNAME_COLORS.length]})`;
 }
 
 //  The tunnel light, in the product's own status colours rather than the

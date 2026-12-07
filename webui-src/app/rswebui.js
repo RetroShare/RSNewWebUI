@@ -1,4 +1,7 @@
 const m = require('mithril');
+const session = require('session_storage');
+const createEventStream = require('event_stream');
+const startBackgroundTask = require('background_task');
 
 const RsEventsType = {
   NONE: 0, // Used internally to detect invalid event type passed
@@ -72,10 +75,10 @@ let eventQueueRetry = null;
 let eventQueueEpoch = 0;
 const loginKey = {
   generation: 0,
-  username: sessionStorage.getItem('rs_username') || '',
-  passwd: sessionStorage.getItem('rs_passwd') || '',
-  isVerified: sessionStorage.getItem('rs_isVerified') === 'true',
-  url: sessionStorage.getItem('rs_url') || API_URL,
+  username: session.read('rs_username'),
+  passwd: session.read('rs_passwd'),
+  isVerified: session.read('rs_isVerified') === 'true',
+  url: session.read('rs_url') || API_URL,
 };
 
 // Make this as object property?
@@ -89,18 +92,32 @@ function setKeys(username, password, url = API_URL, verified = true) {
   loginKey.isVerified = verified;
 
   if (verified) {
-    sessionStorage.setItem('rs_username', username);
-    sessionStorage.setItem('rs_passwd', password);
-    sessionStorage.setItem('rs_url', url);
-    sessionStorage.setItem('rs_isVerified', 'true');
+    session.write('rs_username', username);
+    session.write('rs_passwd', password);
+    session.write('rs_url', url);
+    session.write('rs_isVerified', 'true');
   } else {
-    sessionStorage.removeItem('rs_isVerified');
+    session.write('rs_username', null);
+    session.write('rs_passwd', null);
+    session.write('rs_isVerified', null);
+    clearTimeout(userList.fetchTimer);
+    userList.fetchTimer = null;
+    userList.pendingIds.clear();
+    userList.users = [];
+    userList.userMap = {};
+    eventQueue.events[RsEventsType.CHAT_SERVICE].messages = {};
   }
 }
 
 function logout() {
   setKeys('', '', loginKey.url, false);
-  m.route.set('/');
+  reloadLogin();
+}
+
+function reloadLogin() {
+  m.route.set('/', null, { replace: true });
+  // Feature caches live in loaded modules. Drop them before another login.
+  window.location.reload();
 }
 
 function stopEventQueue() {
@@ -114,8 +131,8 @@ function stopEventQueue() {
 
 function expireSession(generation) {
   if (generation !== loginKey.generation || !loginKey.isVerified) return;
-  setKeys(loginKey.username, loginKey.passwd, loginKey.url, false);
-  m.route.set('/', null, { replace: true });
+  setKeys(loginKey.username, '', loginKey.url, false);
+  reloadLogin();
 }
 
 //  What the API is doing, seen from this browser. Shown on the Debug page: a
@@ -173,6 +190,7 @@ function rsJsonApiRequest(
   options = {}
 ) {
   const generation = loginKey.generation;
+  headers = { ...headers };
   headers['Accept'] = 'application/json';
   if (loginKey.isVerified) {
     if (loginKey.username && loginKey.passwd) {
@@ -185,9 +203,14 @@ function rsJsonApiRequest(
   // Keep status local to this request, including when deserialization fails.
   // A request that receives no HTTP response must retain status 0.
   let httpStatus = 0;
-  // NOTE: After upgrading to mithrilv2, options.extract is no longer required
-  // since the status will become part of return value and then
-  // handleDeserialize can also be simply passed as options.deserialize
+  const staleResult = () => ({ status: 0, statusText: 'session changed', body: {}, stale: true });
+  const deliver = (result, success) => {
+    try {
+      callback(result, success);
+    } catch (error) {
+      console.error('[RS] Error in callback for path:', path, error);
+    }
+  };
   return m
     .request({
       method: 'POST',
@@ -212,13 +235,14 @@ function rsJsonApiRequest(
     })
     .then((result) => {
       recordRequestTime(path, performance.now() - startedAt);
+      if (generation !== loginKey.generation) {
+        const stale = staleResult();
+        deliver(stale, false);
+        return stale;
+      }
       if (result.status === 200) {
         connectionState.status = true;
-        try {
-          callback(result.body, true);
-        } catch (e) {
-          console.error('[RS] Error in success callback for path:', path, e);
-        }
+        deliver(result.body, true);
       } else {
         //  An answer, whatever its code, proves the core is there. A 404 on an
         //  endpoint this build does not expose, or a 401 on a stale password,
@@ -239,50 +263,30 @@ function rsJsonApiRequest(
         } else {
           console.error('[RS] HTTP error:', result.status, result.statusText);
         }
-        try {
-          callback(result, false);
-        } catch (e) {
-          console.error('[RS] Error in error callback for path:', path, e);
-        }
+        deliver(result, false);
       }
       return result;
-    })
-    .catch(function (e) {
+    }, function (e) {
       recordRequestTime(path, performance.now() - startedAt);
-      //  Reaching here after a valid 200 means the body could not be parsed,
-      //  i.e. the response was cut short. The core answered and is still there;
-      //  it is the answer that did not survive the trip.
-      connectionState.status = httpStatus !== 0;
-      if (httpStatus === 401 || httpStatus === 403) expireSession(generation);
-      try {
-        callback(e, false);
-      } catch (cbErr) {
-        // console.error('[RS] Error in catch callback for path:', path, cbErr);
+      if (generation !== loginKey.generation) {
+        const stale = staleResult();
+        deliver(stale, false);
+        return stale;
       }
+      const timedOut = httpStatus === 0 && options.timeout > 0
+        && performance.now() - startedAt >= options.timeout;
+      if (!timedOut) connectionState.status = httpStatus !== 0;
+      if (httpStatus === 401 || httpStatus === 403) expireSession(generation);
+      const result = { status: httpStatus, statusText: 'request failed', body: {}, timedOut };
+      deliver(result, false);
       console.error('[RS] Error: While sending request for path:', path, '\ninfo:', e);
-      //  Resolve to the same shape as a real answer, with an empty body. Most
-      //  call sites go straight for res.body.retval, and resolving undefined
-      //  turned every failed request into a TypeError thrown inside an onclick,
-      //  where nothing catches it: the button silently does nothing. Every
-      //  defensive check in the code base tests res.body.retval or res.body, so
-      //  an empty body still reads as a failure to all of them.
-      return { status: httpStatus, statusText: 'request failed', body: {} };
+      return result;
     });
 }
 
 function setBackgroundTask(task, interval, taskInScope) {
-  // Always use bound(.bind) function when accsssing outside objects
-  // to avoid loss of scope
-  task();
-  let taskId = setTimeout(function caller() {
-    if (taskInScope()) {
-      task();
-      taskId = setTimeout(caller, interval);
-    } else {
-      clearTimeout(taskId);
-    }
-  }, interval);
-  return taskId;
+  const generation = loginKey.generation;
+  return startBackgroundTask(task, interval, () => generation === loginKey.generation && taskInScope());
 }
 
 function computeIfMissing(map, key, missing = () => ({})) {
@@ -489,6 +493,25 @@ function startEventQueue(
     }, 5000);
   };
   let lastIndex = 0;
+  const stream = createEventStream((payload) => {
+    if (!isCurrent()) return;
+    try {
+      const data = JSON.parse(payload);
+      if (Object.prototype.hasOwnProperty.call(data, 'retval')) {
+        if (data.retval.errorNumber !== 0) {
+          displayErrorMessage(`${info} failed: [${data.retval.errorCategory}] ${data.retval.errorMessage}`);
+        } else {
+          connectionState.status = true;
+          successful();
+        }
+      } else if (Object.prototype.hasOwnProperty.call(data, 'event')) {
+        data.event.queueSize = lastIndex;
+        eventQueue.handler(data.event);
+      }
+    } catch (error) {
+      console.error('[RS] Invalid event or event handler failure:', error);
+    }
+  });
   xhr.open('POST', loginKey.url + '/rsEvents/registerEventsHandler', true);
 
   // Set headers for authentication
@@ -526,36 +549,15 @@ function startEventQueue(
     if (currIndex > lastIndex) {
       const parts = xhr.responseText.substring(lastIndex, currIndex);
       lastIndex = currIndex;
-      parts
-        .trim()
-        .split('\n\n')
-        .filter((e) => e.trim().length > 0)
-        .forEach((e) => {
-          if (e.startsWith('data: {')) {
-            try {
-              const data = JSON.parse(e.substr(6));
-              if (Object.prototype.hasOwnProperty.call(data, 'retval')) {
-                if (data.retval.errorNumber !== 0) {
-                  displayErrorMessage(
-                    `${info} failed: [${data.retval.errorCategory}] ${data.retval.errorMessage}`
-                  );
-                } else {
-                  successful();
-                }
-              } else if (Object.prototype.hasOwnProperty.call(data, 'event')) {
-                data.event.queueSize = currIndex;
-                try {
-                  eventQueue.handler(data.event);
-                } catch (err) {
-                  console.error('[RS] Error in event handler:', err, data.event);
-                }
-              }
-            } catch (err) {
-              console.error('[RS] JSON parse error for part:', e, err);
-            }
-          }
-        });
-      if (currIndex > 1e6) {
+      try {
+        stream.push(parts);
+      } catch (error) {
+        console.error('[RS] Event stream framing failed:', error);
+        xhr.abort();
+        reconnect();
+        return;
+      }
+      if (isCurrent() && currIndex > 1e6 && !stream.hasPending) {
         // max 1 MB eventQueue
         startEventQueue(info, loginHeader, displayAuthError, displayErrorMessage, successful, epoch);
         xhr.abort();
@@ -566,6 +568,7 @@ function startEventQueue(
   xhr.onload = () => {
     if (!isCurrent()) return;
     connectionState.status = xhr.status !== 0;
+    if (xhr.status !== 200) displayErrorMessage(`The node returned HTTP ${xhr.status}. Try again.`);
     reconnect();
   };
 
@@ -573,6 +576,7 @@ function startEventQueue(
     if (!isCurrent()) return;
     connectionState.status = false;
     console.error('[RS] Event Queue XHR error occurred:', err);
+    displayErrorMessage('Could not reach the node. Check its address and try again.');
     reconnect();
   };
 
@@ -584,6 +588,7 @@ function startEventQueue(
 
 function logon(loginHeader, displayAuthError, displayErrorMessage, successful) {
   stopEventQueue();
+  const epoch = eventQueueEpoch;
   let authenticated = false;
   startEventQueue('login', loginHeader, displayAuthError, displayErrorMessage, () => {
     if (authenticated) return;
@@ -591,6 +596,9 @@ function logon(loginHeader, displayAuthError, displayErrorMessage, successful) {
     successful();
     userList.loadUsers();
   });
+  return () => {
+    if (epoch === eventQueueEpoch) stopEventQueue();
+  };
 }
 
 //  The core sends times either as a plain number of seconds or wrapped in an

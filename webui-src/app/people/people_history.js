@@ -1,5 +1,5 @@
 const m = require('mithril');
-const motion = require('motion');
+const Dialog = require('dialog');
 const rs = require('rswebui');
 const peopleState = require('people/people_state');
 const icon = require('icon');
@@ -65,17 +65,11 @@ const HistoryBrowserModal = () => {
         return text.includes(query);
       });
 
-      return m('.attach-modal-overlay', {
-        onbeforeremove: motion.exit,
-        onclick: (e) => {
-          if (e.target === e.currentTarget) stateObj.showHistoryModal = false;
-        }
+      return m(Dialog, {
+        label: 'Chat history', mobileOnly: false,
+        overlayClass: 'popup-dialog', sheetClass: 'modal-content modal--titled history-modal',
+        onclose: () => { stateObj.showHistoryModal = false; },
       }, [
-        m('.modal-content.modal--titled.history-modal', {
-          role: 'dialog',
-          'aria-modal': 'true',
-          'aria-label': 'Chat history',
-        }, [
           m('button.modal__close[type=button][aria-label=Close]', {
             onclick: () => (stateObj.showHistoryModal = false),
           }, icon('times')),
@@ -131,7 +125,6 @@ const HistoryBrowserModal = () => {
                     ]);
                   })
           ]),
-        ])
       ]);
     },
   };

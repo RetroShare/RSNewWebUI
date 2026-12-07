@@ -102,6 +102,7 @@ const navIcons = {
 
 const Layout = () => {
   let ownId;
+  let stopRefreshing;
   const createForum = () =>
     ownId &&
     util.popupmessage(
@@ -118,10 +119,7 @@ const Layout = () => {
 
   return {
     oninit: () => {
-      //  Was every 5 s. getForumsSummaries returns the whole list every time,
-      //  and on a phone each poll is a fresh TCP handshake on a server that
-      //  answers one request at a time; the boards list already settled on 30 s.
-      rs.setBackgroundTask(getForums.load, FORUM_LIST_REFRESH_MS, () => {
+      stopRefreshing = rs.setBackgroundTask(getForums.load, FORUM_LIST_REFRESH_MS, () => {
         return m.route.get().includes('/forums');
       });
       peopleUtil.ownIds((data) => {
@@ -134,6 +132,7 @@ const Layout = () => {
         ownId.unshift(0);
       });
     },
+    onremove: () => stopRefreshing?.(),
     view: (vnode) => {
       const forumId = vnode.attrs.pathInfo.mGroupId;
       const msgId = vnode.attrs.pathInfo.mMsgId;
@@ -191,7 +190,9 @@ module.exports = {
         labels: navLabels,
         icons: navIcons,
       }),
-      m('.node-panel', m(Layout, { pathInfo: vnode.attrs })),
+      m('.node-panel', Object.prototype.hasOwnProperty.call(sections, vnode.attrs.tab)
+        ? m(Layout, { pathInfo: vnode.attrs })
+        : m(widget.SectionNotFound, { href: '/forums/MyForums', label: 'Forums' })),
     ];
   },
 };

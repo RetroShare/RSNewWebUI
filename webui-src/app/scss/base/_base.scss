@@ -17,6 +17,21 @@ General site-wide rules
 .forum-post-content,
 .post-description__text,
 .compose-mail__message-body {
+  overflow-wrap: anywhere;
+
+  img {
+    max-width: 100%;
+    height: auto;
+  }
+
+  pre,
+  table {
+    max-width: 100%;
+    overflow-x: auto;
+  }
+
+  table { display: block; }
+
   @include dark-appearance {
     [style*='color'],
     font[color] { color: inherit !important; }

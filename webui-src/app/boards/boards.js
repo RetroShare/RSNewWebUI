@@ -88,6 +88,7 @@ const navIcons = {
 
 const Layout = () => {
   let ownId;
+  let stopRefreshing;
   const createBoard = () => ownId && util.popupmessage(
     m(viewUtil.createboard, { authorId: ownId, onCreated: getBoards.load }),
     'create-board-modal',
@@ -99,7 +100,7 @@ const Layout = () => {
 
   return {
     oninit: () => {
-      rs.setBackgroundTask(getBoards.load, BOARD_LIST_REFRESH_MS, () => {
+      stopRefreshing = rs.setBackgroundTask(getBoards.load, BOARD_LIST_REFRESH_MS, () => {
         return m.route.get().startsWith('/boards');
       });
       peopleUtil.ownIds((data) => {
@@ -112,6 +113,7 @@ const Layout = () => {
         ownId.unshift(0);
       });
     },
+    onremove: () => stopRefreshing?.(),
     view: (vnode) =>
       m('.widget', {
         class: vnode.attrs.pathInfo.mGroupId && !vnode.attrs.pathInfo.mMsgId ? 'boards-detail-widget' : '',
@@ -164,7 +166,9 @@ module.exports = {
         labels: navLabels,
         icons: navIcons,
       }),
-      m('.node-panel', m(Layout, { pathInfo: vnode.attrs })),
+      m('.node-panel', Object.prototype.hasOwnProperty.call(sections, vnode.attrs.tab)
+        ? m(Layout, { pathInfo: vnode.attrs })
+        : m(widget.SectionNotFound, { href: '/boards/MyBoards', label: 'Boards' })),
     ];
   },
 };

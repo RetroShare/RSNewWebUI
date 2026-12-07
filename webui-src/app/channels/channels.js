@@ -114,6 +114,7 @@ const navIcons = {
 
 const Layout = () => {
   let ownId;
+  let stopRefreshing;
   const createChannel = () => ownId && widget.popupMessage(
     m(viewUtil.createchannel, { authorId: ownId, onCreated: getChannels.load }),
     'create-channel-modal',
@@ -125,12 +126,7 @@ const Layout = () => {
 
   return {
     oninit: () => {
-      //  The scope predicate has to return a boolean: setBackgroundTask stops
-      //  after the first interval on undefined, and the list is then never
-      //  refreshed while the page stays open. Same
-      //  period as the boards list, which asks the same kind of question -- a
-      //  five second poll of a whole summaries list is a lot to pay on a phone.
-      rs.setBackgroundTask(getChannels.load, CHANNEL_LIST_REFRESH_MS, () =>
+      stopRefreshing = rs.setBackgroundTask(getChannels.load, CHANNEL_LIST_REFRESH_MS, () =>
         m.route.get().startsWith('/channels')
       );
       peopleUtil.ownIds((data) => {
@@ -143,7 +139,7 @@ const Layout = () => {
         ownId.unshift(0); // we need an extra check when a channel is created with no identity.
       });
     },
-    // onupdate: getChannels.load,
+    onremove: () => stopRefreshing?.(),
     view: (vnode) =>
       m('.widget', {
         class: vnode.attrs.pathInfo.mGroupId && !vnode.attrs.pathInfo.mMsgId ? 'channels-detail-widget' : '',
@@ -195,7 +191,9 @@ module.exports = {
         labels: navLabels,
         icons: navIcons,
       }),
-      m('.node-panel', m(Layout, { pathInfo: vnode.attrs })),
+      m('.node-panel', Object.prototype.hasOwnProperty.call(sections, vnode.attrs.tab)
+        ? m(Layout, { pathInfo: vnode.attrs })
+        : m(widget.SectionNotFound, { href: '/channels/MyChannels', label: 'Channels' })),
     ];
   },
 };

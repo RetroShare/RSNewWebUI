@@ -32,6 +32,16 @@ const ListError = {
   ]),
 };
 
+const SectionNotFound = {
+  view: ({ attrs }) => m('.widget', [
+    m(PageHead, {
+      title: 'Section not found',
+      lead: 'This link does not point to an available section.',
+    }),
+    m('.widget__body', m(m.route.Link, { href: attrs.href }, `Go to ${attrs.label}`)),
+  ]),
+};
+
 const SearchField = {
   view: ({ attrs }) => {
     const submits = Boolean(attrs.onSubmit);
@@ -425,6 +435,7 @@ function confirmMessage(options) {
 module.exports = {
   TableLoading,
   ListError,
+  SectionNotFound,
   Loading,
   BackButton,
   Menu,

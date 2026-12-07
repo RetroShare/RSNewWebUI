@@ -1,4 +1,5 @@
 const m = require('mithril');
+const { sanitize, escapeText } = require('rich_text');
 const select = require('select');
 const motion = require('motion');
 const rs = require('rswebui');
@@ -9,19 +10,13 @@ const icon = require('icon');
 const toast = require('toast');
 const widget = require('widgets');
 const mailApi = require('mail/mail_api');
+const composerData = require('mail/composer_data');
 
 const UserAvatarsCache = {};
 const RecipientDetailsCache = {};
-const MAX_RECIPIENTS = 20;
-const RecipientResult = require('mail/mail_recipient_result');
-
-function formatFileSize(bytes) {
-  if (!bytes) return '0 B';
-  const k = 1024;
-  const sizes = ['B', 'KB', 'MB', 'GB'];
-  const i = Math.floor(Math.log(bytes) / Math.log(k));
-  return parseFloat((bytes / Math.pow(k, i)).toFixed(1)) + ' ' + sizes[i];
-}
+const { MAX_RECIPIENTS } = composerData;
+const RecipientField = require('mail/mail_recipients');
+const createAttachments = require('mail/mail_attachments');
 
 //  Set by the open composer so the popup's close button can ask it whether
 //  there is a draft worth keeping. One composer is open at a time.
@@ -31,7 +26,21 @@ const Layout = () => {
   let showCc = false;
   let showBcc = false;
   const ownAvatars = {};
-  let attachments = [];
+  let pending = false;
+  let imagePending = false;
+  let imageReader;
+  let active = true;
+  const attachments = createAttachments(() => m.redraw());
+  let initializationError = '';
+  let ready = false;
+  let closeHandler;
+
+  async function removeOldDraft(id) {
+    if (!id) return;
+    try { if (await mailApi.deleteMessage(id)) return; }
+    catch (error) { console.error('Could not remove old draft:', error); }
+    toast.warning('The old draft could not be removed.');
+  }
   let showEmojiPicker = false;
   let hoveredRecipient = null;
 
@@ -93,6 +102,8 @@ const Layout = () => {
   };
 
   function insertContentIntoMailBody(content) {
+    if (!active || pending) return;
+    if (typeof content === 'string') content = sanitize(content);
     const mailBody = document.querySelector('#composerMailBody');
     if (!mailBody) return;
     mailBody.focus();
@@ -136,7 +147,7 @@ const Layout = () => {
   function insertEmoji(emoji) {
     insertContentIntoMailBody(document.createTextNode(emoji));
   }
-  async function loadMailUserDetails(msgType, senderId, recipientList, isDirectMail, ccList) {
+  async function loadMailUserDetails(msgType, senderId, recipientList, isDirectMail, ccList, bccList) {
     Data.allUsers = await peopleUtil.sortUsers(rs.userList.users);
 
     // Wrap ownIds in a Promise
@@ -202,14 +213,17 @@ const Layout = () => {
           }
         }
       });
+      if (resolvedSenderId && !Data.recipients.to.sendList.length) {
+        Data.recipients.to.sendList.push({ mGroupId: resolvedSenderId, mGroupName: rs.userList.username(resolvedSenderId) });
+      }
     }
 
     if (msgType === 'draft' || msgType === 'replyAll') {
       // Add other "To" recipients
       if (recipientList) {
         Object.keys(recipientList).forEach((recip) => {
-          if (recip !== resolvedSenderId && !Data.ownId.includes(recip)) {
-            const user = Data.allUsers.find((u) => u.mGroupId === recip);
+          if (msgType === 'draft' || (recip !== resolvedSenderId && !Data.ownId.includes(recip))) {
+            const user = Data.allUsers.find((u) => u.mGroupId === recip) || { mGroupId: recip, mGroupName: rs.userList.username(recip) };
             if (user && !Data.recipients.to.sendList.some((item) => item.mGroupId === recip)) {
               Data.recipients.to.sendList.push(user);
               if (!UserAvatarsCache[recip]) {
@@ -230,8 +244,8 @@ const Layout = () => {
       // Add other "Cc" recipients
       if (ccList) {
         Object.keys(ccList).forEach((recip) => {
-          if (recip !== resolvedSenderId && !Data.ownId.includes(recip)) {
-            const user = Data.allUsers.find((u) => u.mGroupId === recip);
+          if (msgType === 'draft' || (recip !== resolvedSenderId && !Data.ownId.includes(recip))) {
+            const user = Data.allUsers.find((u) => u.mGroupId === recip) || { mGroupId: recip, mGroupName: rs.userList.username(recip) };
             if (user && !Data.recipients.cc.sendList.some((item) => item.mGroupId === recip)) {
               Data.recipients.cc.sendList.push(user);
               if (!UserAvatarsCache[recip]) {
@@ -249,11 +263,15 @@ const Layout = () => {
           }
         });
       }
+      if (msgType === 'draft') {
+        Data.recipients.bcc.sendList = Object.keys(bccList || {}).map((id) =>
+          Data.allUsers.find((user) => user.mGroupId === id) || { mGroupId: id, mGroupName: rs.userList.username(id) });
+      }
     }
 
     if (msgType === 'reply' || msgType === 'replyAll' || msgType === 'forward') {
       Data.identity = Data.ownId.filter((id) =>
-        Object.prototype.hasOwnProperty.call(recipientList, id)
+        Object.prototype.hasOwnProperty.call(recipientList || {}, id)
       )[0];
     }
 
@@ -264,8 +282,9 @@ const Layout = () => {
     }
   }
   async function loadDetails(attrs) {
-    const { msgType, senderId, recipientList, ccList, isDirectMail } = await attrs;
-    await loadMailUserDetails(msgType, senderId, recipientList, isDirectMail, ccList);
+    const { msgType, senderId, recipientList, ccList, bccList, isDirectMail } = await attrs;
+    await loadMailUserDetails(msgType, senderId, recipientList, isDirectMail, ccList, bccList);
+    if (!active) return;
 
     Object.keys(Data.recipients).forEach((item) => {
       Data.recipients[item].inputList = Data.allUsers;
@@ -296,7 +315,7 @@ const Layout = () => {
     if (msgType === 'draft') {
       const { subject, replyMessage } = await attrs;
       const tmb = document.querySelector('#composerMailBody');
-      Data.bodyHtml = replyMessage || '';
+      Data.bodyHtml = sanitize(replyMessage);
       if (tmb) tmb.innerHTML = Data.bodyHtml;
       Data.subject = subject || '';
       return;
@@ -316,13 +335,13 @@ const Layout = () => {
         -----${headerTitle}-----
         <br>
         <b>From: </b>
-        <a href="retroshare://message?id=${senderId}">${rs.userList.username(senderId)}</a>
+        <a href="retroshare://message?id=${encodeURIComponent(senderId)}">${escapeText(rs.userList.username(senderId))}</a>
         <br>
         <b>To: </b>
         ${recipientList ? Object.keys(recipientList).map(
           (recip) => `
-          <a href="retroshare://message?id=${recip}">
-             ${rs.userList.username(recipientList[recip]._addr_string) || 'Unknown'},
+          <a href="retroshare://message?id=${encodeURIComponent(recip)}">
+             ${escapeText(rs.userList.username(recipientList[recip]._addr_string) || 'Unknown')},
           </a>
         `
         ).join('') : ''}
@@ -332,27 +351,27 @@ const Layout = () => {
         <span>${dateLong} ${time}</span>
         <br>
         <b>Subject: </b>
-        <span>${subject}</span>
+        <span>${escapeText(subject)}</span>
         <br>
         <br>
         ${msgType !== 'forward' ? `
         <span>
           On ${timeStamp.toLocaleDateString()} ${time},
-           <a href="retroshare://message?id=${senderId}">${rs.userList.username(senderId)}</a>
+            <a href="retroshare://message?id=${encodeURIComponent(senderId)}">${escapeText(rs.userList.username(senderId))}</a>
           wrote:
         </span>
         ` : ''}
       `;
-      const bodyHtml = `
+      const bodyHtml = sanitize(`
         <br>
         <br>
         <div>
           ${replyMessageHeader}
-          <div class="original-message" style="margin-left: 20px;">
+          <blockquote>
             ${replyMessage}
-          </div>
+          </blockquote>
         </div>
-      `;
+      `);
       if (tmb) {
         tmb.innerHTML = bodyHtml;
       }
@@ -365,14 +384,27 @@ const Layout = () => {
     }
   }
   return {
-    oninit: async (v) => await loadDetails(v.attrs),
+    oninit: async (v) => {
+      try { attachments.restore(v.attrs.files || []); await loadDetails(v.attrs); }
+      catch (error) {
+        console.error('Could not open composer:', error);
+        initializationError = 'Could not open this message. Close it and try again.';
+      } finally { ready = true; m.redraw(); }
+    },
+    onremove: () => {
+      active = false;
+      attachments.dispose();
+      imageReader?.abort();
+      if (requestComposerClose === closeHandler) requestComposerClose = null;
+    },
     view: (v) => {
       // get recipientType from the function call to handle events for all recipient types
       function matchUsers(query) {
         const q = (query || '').trim().toLowerCase();
-        if (!q) return Data.allUsers.slice(0, 200);
+        if (!q) return Data.allUsers;
         return Data.allUsers.filter((item) =>
           (item.mGroupName || '').toLowerCase().includes(q)
+          || (item.mGroupId || '').toLowerCase().includes(q)
         );
       }
       function handleInput(e, recipientType) {
@@ -392,6 +424,7 @@ const Layout = () => {
       }
       function handleClick(item, recipientType) {
         if (totalRecipients() >= MAX_RECIPIENTS) return;
+        if (Data.recipients[recipientType].sendList.some((recipient) => recipient.mGroupId === item.mGroupId)) return;
         Data.recipients[recipientType].sendList.push(item);
         if (item.mGroupId && !UserAvatarsCache[item.mGroupId]) {
           rs.rsJsonApiRequest(
@@ -413,6 +446,15 @@ const Layout = () => {
           (item) => item.mGroupId !== recipient.mGroupId
         );
       }
+      const recipientActions = {
+        input: handleInput, focus: handleFocus, select: handleClick, remove: removeSelectedItem,
+        hover: showRecipientTooltip, leave: () => { hoveredRecipient = null; },
+      };
+      const recipientField = (kind, children) => m(RecipientField, {
+        kind, field: Data.recipients[kind], avatars: UserAvatarsCache, actions: recipientActions,
+        disabled: pending || !ready,
+        full: totalRecipients() >= MAX_RECIPIENTS,
+      }, children);
       //  Words that promise a file. Whole words only -- "detached" and
       //  "attaching a note" should not both trip it, and \b on each side keeps
       //  it out of the middle of longer ones.
@@ -447,17 +489,14 @@ const Layout = () => {
         return ATTACH_WORDS.test(composedText());
       }
 
-      //  MsgAddress modes, as the core defines them (Rs::Mail::MsgAddress).
-      const ADDRESS_TYPE_GXSID = 0x02;
-      const ADDRESS_MODE = { to: 0x01, cc: 0x02, bcc: 0x03 };
-
       function hasContent() {
         const body = document.querySelector('#composerMailBody');
         const text = body ? (body.innerText || '').trim() : '';
         return Boolean(
           (Data.subject || '').trim() ||
           text ||
-          attachments.length ||
+          body?.querySelector('img[src]') ||
+          attachments.items.length ||
           Data.recipients.to.sendList.length ||
           Data.recipients.cc.sendList.length ||
           Data.recipients.bcc.sendList.length
@@ -467,31 +506,11 @@ const Layout = () => {
       //  Everything the composer holds, in the shape MessageInfo serialises.
       function draftInfo() {
         const body = document.querySelector('#composerMailBody');
-        const destinations = [];
-        ['to', 'cc', 'bcc'].forEach((kind) => {
-          Data.recipients[kind].sendList.forEach((item) => {
-            destinations.push({
-              _type: ADDRESS_TYPE_GXSID,
-              _mode: ADDRESS_MODE[kind],
-              _addr_string: item.mGroupId,
-            });
-          });
+        return composerData.draftInfo({
+          identity: Data.identity, subject: Data.subject, html: body ? sanitize(body.innerHTML) : '',
+          recipients: composerData.resolveRecipients(Data.recipients, Data.allUsers),
+          attachments: attachments.serialize(),
         });
-        return {
-          msgId: '',
-          from: { _type: ADDRESS_TYPE_GXSID, _mode: 0, _addr_string: Data.identity || '' },
-          to: destinations[0] || { _type: 0, _mode: 0, _addr_string: '' },
-          destinations,
-          msgflags: 0,
-          title: Data.subject || '',
-          msg: body ? body.innerHTML : '',
-          attach_title: '',
-          attach_comment: '',
-          files: [],
-          size: 0,
-          count: 0,
-          ts: Math.floor(Date.now() / 1000),
-        };
       }
 
       //  MessageToDraft always mints a NEW message id -- it ignores the one
@@ -500,28 +519,36 @@ const Layout = () => {
       //  fills with copies of the same unfinished mail. A failed save keeps
       //  the composer open: closing it would discard the text the toast just
       //  said could not be kept.
-      function saveDraft(onDone) {
+      async function saveDraft(onDone) {
+        if (pending || imagePending || !ready || initializationError) return;
+        if (attachments.busy || attachments.hasErrors) { toast.warning('Retry, remove, or wait for pending attachments before saving.'); return; }
         if (!hasContent()) {
           if (onDone) onDone();
           return;
         }
         const previousId = v.attrs.draftMsgId;
-        rs.rsJsonApiRequest('/rsMail/MessageToDraft',
-          { info: draftInfo(), msgParentId: '' },
-          (data, success) => {
-            const ok = Boolean(success && data && data.retval);
-            if (ok && previousId) mailApi.deleteMessage(previousId);
-            toast.result(ok, 'Saved to drafts', 'Could not save the draft');
-            if (ok && onDone) onDone();
-            m.redraw();
-          });
+        pending = true;
+        try {
+          const ok = await mailApi.saveDraft(draftInfo());
+          if (!ok) { toast.error('Could not save the draft'); return; }
+          await removeOldDraft(previousId);
+          toast.success('Saved to drafts');
+          if (active && onDone) onDone();
+        } catch (error) {
+          console.error('Could not save draft:', error);
+          toast.error('Could not save the draft');
+        } finally { pending = false; m.redraw(); }
       }
 
       //  Closing a composer with something in it. Three answers, because
       //  silently discarding and silently saving are both wrong: one loses
       //  work, the other fills the drafts box with things nobody wanted.
       function requestClose() {
-        if (!hasContent()) {
+        if (pending || imagePending || attachments.busy) {
+          toast.info('Wait for the current operation to finish, or remove pending attachments');
+          return;
+        }
+        if (initializationError || !hasContent()) {
           v.attrs.setShowCompose(false);
           return;
         }
@@ -535,22 +562,19 @@ const Layout = () => {
         });
       }
 
-      requestComposerClose = requestClose;
+      closeHandler = requestClose;
+      requestComposerClose = closeHandler;
 
       function sendMail() {
-        // Auto-add inputVal if user typed recipient but didn't click dropdown item
-        ['to', 'cc', 'bcc'].forEach((type) => {
-          const val = Data.recipients[type].inputVal ? Data.recipients[type].inputVal.trim() : '';
-          if (val) {
-            const match = Data.allUsers.find((u) => u.mGroupName && (u.mGroupName.toLowerCase() === val.toLowerCase() || u.mGroupId === val));
-            if (match && !Data.recipients[type].sendList.some((item) => item.mGroupId === match.mGroupId)) {
-              Data.recipients[type].sendList.push(match);
-            } else if (!match && val.length > 5) {
-              Data.recipients[type].sendList.push({ mGroupId: val, mGroupName: val });
-            }
-            Data.recipients[type].inputVal = '';
-          }
-        });
+        if (pending || imagePending || !ready || initializationError) return;
+        if (attachments.busy || attachments.hasErrors) { toast.warning('Retry, remove, or wait for pending attachments before sending.'); return; }
+        try {
+          const recipients = composerData.resolveRecipients(Data.recipients, Data.allUsers);
+          composerData.RECIPIENT_KINDS.forEach((kind) => {
+            Data.recipients[kind].sendList = recipients[kind];
+            Data.recipients[kind].inputVal = '';
+          });
+        } catch (error) { toast.warning(error.message); return; }
 
         const to = Data.recipients.to.sendList.map((toItem) => toItem.mGroupId);
 
@@ -575,11 +599,12 @@ const Layout = () => {
         //  Last guard before delivery: the message says it carries a file and
         //  nothing is attached. Asking is cheap; a mail that has already gone
         //  cannot be recalled.
-        if (attachments.length === 0 && promisesAnAttachment()) {
+        const body = document.querySelector('#composerMailBody');
+        if (!attachments.items.length && !body?.querySelector('img[src], a[href^="retroshare://file"]') && promisesAnAttachment()) {
           widget.confirmMessage({
             title: 'No file is attached',
             message: 'This message mentions an attachment, but nothing is attached to it.',
-            description: 'Attach the file, or send the message as it is.',
+            description: 'Attach a file, insert an image or a RetroShare file link, or send the message as it is.',
             cancelLabel: 'Go back',
             confirmLabel: 'Send anyway',
             onConfirm: deliverMail,
@@ -590,7 +615,10 @@ const Layout = () => {
         deliverMail();
       }
 
-      function deliverMail() {
+      async function deliverMail() {
+        if (pending || imagePending || attachments.busy || attachments.hasErrors || !active) return;
+        pending = true;
+        showEmojiPicker = false;
         const to = Data.recipients.to.sendList.map((toItem) => toItem.mGroupId);
         const cc = Data.recipients.cc.sendList.map((ccItem) => ccItem.mGroupId);
         const bcc = Data.recipients.bcc.sendList.map((bccItem) => bccItem.mGroupId);
@@ -598,50 +626,32 @@ const Layout = () => {
 
         const subject = Data.subject || '(No Subject)';
         const mailBodyElement = document.querySelector('#composerMailBody');
-        let fullMailBody = mailBodyElement ? mailBodyElement.innerHTML : '';
+        const fullMailBody = mailBodyElement ? mailBodyElement.innerHTML : '';
+        const mailBody = sanitize(`<div>${fullMailBody}</div>`);
 
-        if (attachments.length > 0) {
-          //  This HTML is the message itself, so every value has to be a
-          //  literal: the recipient's client has none of our custom
-          //  properties, and `font-weight: var(--w-label)` silently resolved
-          //  to normal weight in whatever opened the mail.
-          const attHtml = `
-            <br/><hr style="border:none;border-top:1px solid #e2e8f0;margin:1rem 0;"/><div style="margin-top:10px;font-weight:500;font-size:0.9rem;">Attachments (${attachments.length}):</div>
-            <ul style="list-style:none;padding:0;margin:6px 0;">
-              ${attachments.map((att) => `<li style="padding:4px 0;font-size:0.875rem;">📎 <b>${att.name}</b> <span style="opacity:0.7;font-size:0.8em;">(${att.size})</span></li>`).join('')}
-            </ul>
-          `;
-          fullMailBody += attHtml;
-        }
-
-        const mailBody = `<div>${fullMailBody}</div>`;
-
-        rs.rsJsonApiRequest('/rsMail/sendMail', { from, subject, mailBody, to, cc, bcc }, (data, success) => {
-          const isOk = success && data && (
-            data.retval > 0 ||
-            data.retval === true ||
-            (Array.isArray(data.trackingIds) && data.trackingIds.length > 0)
-          );
+        try {
+          const isOk = await mailApi.sendMessage({ from, subject, mailBody, to, cc, bcc, attachments: attachments.serialize() });
           if (isOk) {
             //  The draft has become a sent mail; leaving it in the box would
             //  show the same message twice.
-            if (v.attrs.draftMsgId) mailApi.deleteMessage(v.attrs.draftMsgId);
+            await removeOldDraft(v.attrs.draftMsgId);
             Object.keys(Data.recipients).forEach((recipientType) => {
               Data.recipients[recipientType].sendList = [];
             });
             Data.subject = '';
-            if (mailBodyElement) mailBodyElement.innerHTML = '';
-            attachments = [];
-            v.attrs.setShowCompose(false);
+            if (active && mailBodyElement) mailBodyElement.innerHTML = '';
+            if (active) v.attrs.setShowCompose(false);
           }
-          toast.result(isOk, 'Mail sent',
-            data?.errorMsg || data?.errorMessage || 'Failed to send mail');
-          m.redraw();
-        });
+          toast.result(isOk, 'Mail sent', 'Failed to send mail. Your message is still here.');
+        } catch (error) {
+          console.error('Could not send mail:', error);
+          toast.error('Failed to send mail. Your message is still here.');
+        } finally { pending = false; m.redraw(); }
       }
       return m('.widget', [
         m('.widget__heading', m('h3', 'Compose a mail')),
-        m('.widget__body.compose-mail', [
+        initializationError && m('p[role=alert]', initializationError),
+        m('fieldset.widget__body.compose-mail', { disabled: pending || !ready || Boolean(initializationError), 'aria-label': 'Compose message', 'aria-busy': String(pending) }, [
           m('.compose-mail__from', [
             m('label[for=idtags].bold', 'From: '),
             Data.identity && m(peopleUtil.UserAvatar, {
@@ -671,70 +681,13 @@ const Layout = () => {
                     },
                     rs.userList.userMap[id]
                       ? (rs.userList.userMap[id].name || id) + ' (' + id.slice(0, 12) + '...)'
-                      : 'No Signature'
+                       : id
                   )
                 )
             ),
           ]),
           m('.compose-mail__recipients', [
-            m('.compose-mail__recipients__container', [
-              m('label.bold', 'To: '),
-              m('.recipients', [
-                Data.recipients.to.sendList.length > 0 &&
-                  Data.recipients.to.sendList.map((recipient) =>
-                    m('.recipients__selected', [
-                      m(peopleUtil.UserAvatar, {
-                        avatar: UserAvatarsCache[recipient.mGroupId],
-                        firstLetter: recipient.mGroupName ? recipient.mGroupName.slice(0, 1).toUpperCase() : '',
-                        identityId: recipient.mGroupId,
-                        size: 20,
-                      }),
-                      m('span', recipient.mGroupName),
-                      icon('times', {
-                        onclick: () => removeSelectedItem(recipient, 'to'),
-                      }),
-                    ])
-                  ),
-                m('.recipients__input', [
-                  m('input[type=text].recipients__input-field', {
-                    value: Data.recipients.to.inputVal,
-                    oninput: (e) => handleInput(e, 'to'),
-                    onfocus: () => handleFocus('to'),
-                    placeholder: totalRecipients() >= MAX_RECIPIENTS
-                      ? 'Max recipients reached'
-                      : Data.recipients.to.sendList.length === 0
-                        ? 'Recipients'
-                        : '',
-                    disabled: totalRecipients() >= MAX_RECIPIENTS,
-                  }),
-                  m('ul.recipients__input-list[autocomplete=off]', [
-                    Data.recipients.to.inputList.length > 0
-                      ? Data.recipients.to.inputList.map((item) =>
-                          //  The key sits on the li: a key on a child of an
-                          //  unkeyed parent does nothing, so every keystroke
-                          //  that reordered the list rebuilt each row --
-                          //  IntersectionObserver and all.
-                          m('li', {
-                            key: item.mGroupId,
-                            onclick: () => handleClick(item, 'to'),
-                            onmouseenter: (event) => showRecipientTooltip(item, event.currentTarget),
-                            onmouseleave: () => (hoveredRecipient = null),
-                          }, m(RecipientResult, { item }))
-                        )
-                      : m('li', 'No Item'),
-                  ]),
-                ]),
-              ]),
-              m('.compose-mail__recipients__toggles', {
-                style: {
-                  display: 'flex',
-                  gap: '1rem',
-                  alignItems: 'center',
-                  marginLeft: 'auto',
-                  paddingRight: '0.5rem',
-                  userSelect: 'none',
-                }
-              }, [
+            recipientField('to', m('.compose-mail__recipients__toggles', [
                 m('button.compose-mail__field-toggle[type=button]', {
                   class: showCc ? 'is-on' : '',
                   'aria-pressed': String(showCc),
@@ -745,123 +698,86 @@ const Layout = () => {
                   'aria-pressed': String(showBcc),
                   onclick: () => showBcc = !showBcc
                 }, 'Bcc')
-              ])
-            ]),
+              ])),
             ['cc', 'bcc'].map((recipientType) => {
               const isVisible = recipientType === 'cc' ? showCc : showBcc;
-              return isVisible && m('.compose-mail__recipients__container', [
-                m('label.bold', `${recipientType}: `),
-                m('.recipients', [
-                  Data.recipients[recipientType].sendList.length > 0 &&
-                    Data.recipients[recipientType].sendList.map((recipient) =>
-                      m('.recipients__selected', [
-                        m(peopleUtil.UserAvatar, {
-                          avatar: UserAvatarsCache[recipient.mGroupId],
-                          firstLetter: recipient.mGroupName ? recipient.mGroupName.slice(0, 1).toUpperCase() : '',
-                          identityId: recipient.mGroupId,
-                          size: 20,
-                        }),
-                        m('span', recipient.mGroupName),
-                        icon('times', {
-                          onclick: () => removeSelectedItem(recipient, recipientType),
-                        }),
-                      ])
-                    ),
-                  m('.recipients__input', [
-                    m('input[type=text].recipients__input-field', {
-                      value: Data.recipients[recipientType].inputVal,
-                      oninput: (e) => handleInput(e, recipientType),
-                      onfocus: () => handleFocus(recipientType),
-                      placeholder: totalRecipients() >= MAX_RECIPIENTS ? 'Max recipients reached' : '',
-                      disabled: totalRecipients() >= MAX_RECIPIENTS,
-                    }),
-                    m('ul.recipients__input-list[autocomplete=off]', [
-                      Data.recipients[recipientType].inputList.length > 0
-                        ? Data.recipients[recipientType].inputList.map((item) =>
-                            m(
-                              'li',
-                              {
-                                key: item.mGroupId,
-                                onclick: () => handleClick(item, recipientType),
-                                onmouseenter: (event) => showRecipientTooltip(item, event.currentTarget),
-                                onmouseleave: () => (hoveredRecipient = null),
-                              },
-                              m(RecipientResult, { item })
-                            )
-                          )
-                        : m('li', 'No Item'),
-                    ]),
-                  ]),
-                ]),
-              ]);
+              return isVisible && recipientField(recipientType);
             }),
             totalRecipients() >= MAX_RECIPIENTS && m('.compose-mail__recipient-limit',
               `Maximum of ${MAX_RECIPIENTS} recipients reached. Remove a recipient to add more.`),
             renderRecipientTooltip(),
           ]),
           m('input.compose-mail__subject[type=text][placeholder=Subject]', {
+            'aria-label': 'Subject',
             value: Data.subject,
             oninput: (e) => (Data.subject = e.target.value),
           }),
 
-          // Hidden File Inputs
           m('input#mail-file-attach[type=file]', {
-            hidden: true,
-            multiple: true,
-            onchange: (e) => {
-              const files = Array.from(e.target.files || []);
-              files.forEach((file) => {
-                attachments.push({
-                  name: file.name,
-                  size: formatFileSize(file.size),
-                  type: file.type,
-                  rawFile: file,
-                });
-              });
-              e.target.value = '';
-              m.redraw();
+            hidden: true, multiple: true,
+            onchange: (event) => {
+              if (!pending && ready) attachments.add(Array.from(event.target.files || []));
+              event.target.value = '';
             },
           }),
           m('input#mail-image-attach[type=file]', {
             hidden: true,
-            accept: 'image/*',
+            accept: 'image/png,image/jpeg,image/gif,image/webp,image/avif,image/bmp',
             onchange: (e) => {
+              if (pending || imagePending) return;
               const file = e.target.files && e.target.files[0];
               if (file) {
-                const reader = new FileReader();
-                reader.onload = (event) => {
+                if (!/^image\/(png|jpeg|gif|webp|avif|bmp)$/.test(file.type)) {
+                  toast.error('Choose a PNG, JPEG, GIF, WebP, AVIF or BMP image');
+                  return;
+                }
+                imagePending = true;
+                imageReader = new FileReader();
+                imageReader.onload = (event) => {
                   const src = event.target.result;
-                  insertContentIntoMailBody(`<img src="${src}" style="max-width: 100%; max-height: 400px; border-radius: 0.375rem; margin: 0.5rem 0;" />`);
+                  insertContentIntoMailBody(`<img src="${src}" alt="Attached image" />`);
                 };
-                reader.readAsDataURL(file);
+                imageReader.onerror = () => toast.error('Could not read this image');
+                imageReader.onloadend = () => { imagePending = false; m.redraw(); };
+                imageReader.readAsDataURL(file);
               }
               e.target.value = '';
               m.redraw();
             },
           }),
 
-          // File Attachments Bar
-          attachments.length > 0 &&
-            m('.mail-attachments-bar', [
-              m('span.mail-attachments-bar__label', [
-                icon('paperclip'),
-                `Attachments (${attachments.length})`
+          m('p.hint#mail-file-support', 'Files are shared anonymously by hash for 30 days once uploaded. Keep your node online for downloads.'),
+          attachments.items.length > 0 && m('ul.mail-attachments[aria-label=Attachments]', attachments.items.map((item) =>
+            m('li.mail-attachments__item', { key: item.id }, [
+              icon('paperclip'),
+              m('.mail-attachments__details', [
+                m('span.mail-attachments__name', item.name),
+                m('small', `${rs.formatBytes(item.size)} · ${item.status === 'ready' ? 'Ready' : item.status === 'queued' ? 'Queued' : item.status === 'error' ? 'Upload failed' : `Uploading ${item.size ? Math.floor(item.received / item.size * 100) : 0}%`}`),
+                item.error && m('span.mail-attachments__error[role=alert]', item.error),
               ]),
-              attachments.map((att, index) =>
-                m('.mail-attachment-chip', [
-                  icon('file-alt'),
-                  m('span.mail-attachment-chip__name', att.name),
-                  m('span.mail-attachment-chip__size', `(${att.size})`),
-                  m('button.mail-attachment-chip__remove[type=button]', {
-                    'aria-label': `Remove ${att.name}`,
-                    onclick: () => attachments.splice(index, 1),
-                  }, icon('times')),
-                ])
-              )
-            ]),
+              item.status === 'error' && m('button[type=button]', { onclick: () => attachments.retry(item) }, 'Retry'),
+              m('button.is-glyph[type=button]', { 'aria-label': `Remove attachment ${item.name}`, onclick: () => attachments.remove(item) }, icon('times')),
+            ]))),
 
           m('.compose-mail__message', [
             m('.compose-mail__message-body[placeholder=Message][contenteditable]#composerMailBody', {
+              contenteditable: pending || !ready || initializationError ? 'false' : 'true',
+              role: 'textbox',
+              'aria-label': 'Message',
+              'aria-multiline': 'true',
+              onpaste: (event) => {
+                event.preventDefault();
+                const clipboard = event.clipboardData;
+                if (!clipboard) return;
+                const html = clipboard.getData('text/html');
+                insertContentIntoMailBody(html || document.createTextNode(clipboard.getData('text/plain')));
+              },
+              ondragover: (event) => event.preventDefault(),
+              ondrop: (event) => {
+                event.preventDefault();
+                if (!event.dataTransfer) return;
+                insertContentIntoMailBody(document.createTextNode(event.dataTransfer.getData('text/plain')));
+              },
               oncreate: (vnode) => {
                 if (Data.bodyHtml) {
                   vnode.dom.innerHTML = Data.bodyHtml;
@@ -874,14 +790,12 @@ const Layout = () => {
           m('.mail-compose-toolbar', [
             m('.toolbar-left', [
               m('button.mail-tool-btn[type=button]', {
-                title: 'Attach files',
-                onclick: () => {
-                  const input = document.getElementById('mail-file-attach');
-                  if (input) input.click();
-                },
+                title: 'Attach files', 'aria-label': 'Attach files',
+                onclick: () => document.getElementById('mail-file-attach')?.click(),
               }, icon('paperclip')),
               m('button.mail-tool-btn[type=button]', {
                 title: 'Insert image',
+                disabled: imagePending,
                 onclick: () => {
                   const input = document.getElementById('mail-image-attach');
                   if (input) input.click();
@@ -907,7 +821,8 @@ const Layout = () => {
 
             m('button.mail-compose-send-btn.is-primary[type=button]', {
               onclick: sendMail,
-            }, [icon('paper-plane'), m('span', 'Send')]),
+              disabled: pending || imagePending || attachments.busy || attachments.hasErrors,
+            }, [icon('paper-plane'), m('span', pending ? 'Sending…' : imagePending ? 'Reading image…' : attachments.busy ? 'Uploading…' : 'Send')]),
           ]),
         ]),
       ]);

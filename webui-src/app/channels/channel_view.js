@@ -1,4 +1,5 @@
 const m = require('mithril');
+const { RichText } = require('rich_text');
 const select = require('select');
 const rs = require('rswebui');
 const util = require('channels/channels_util');
@@ -795,7 +796,7 @@ const PostView = () => {
         message ? m('.post-description', [
           m('.post-description__text', {
             class: messageExpanded ? '' : 'post-description__text--collapsed',
-          }, m.trust(message)),
+          }, m(RichText, { html: message })),
           hasLongMessage ? m('button.post-description__toggle[type=button]', {
             onclick: () => { messageExpanded = !messageExpanded; },
           }, messageExpanded ? 'Show less' : '…more') : null,

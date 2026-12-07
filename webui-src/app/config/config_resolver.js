@@ -67,7 +67,7 @@ const Layout = {
 
 module.exports = {
   view: (vnode) => {
-    const tab = vnode.attrs.tab;
-    return m(Layout, { tab }, m(sections[tab] || sections.network));
+    const tab = Object.prototype.hasOwnProperty.call(sections, vnode.attrs.tab) ? vnode.attrs.tab : 'network';
+    return m(Layout, { tab }, m(sections[tab]));
   },
 };

@@ -325,14 +325,6 @@
    5. Touch fallbacks (independent of the viewport width)
    ========================================================================= */
 
-@include touch {
-  /* Recipient autocomplete stays open while the field has focus; the list is
-     only kept alive by :hover on desktop. */
-  .compose-mail__recipients .recipients__input:focus-within .recipients__input-list {
-    display: flex;
-  }
-}
-
 /* =========================================================================
    Pull-to-refresh
    ========================================================================= */

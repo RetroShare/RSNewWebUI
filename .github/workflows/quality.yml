@@ -1,0 +1,32 @@
+name: Quality
+
+on:
+  pull_request:
+  push:
+
+permissions:
+  contents: read
+
+jobs:
+  checks:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: webui-src
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: webui-src/package-lock.json
+      - run: npm ci
+      - run: npm test
+      - run: npm run lint
+      - run: npm run build
+      - uses: browser-actions/setup-chrome@v1
+        id: chrome
+      - run: npm run test:browser
+        env:
+          CHROMIUM_EXECUTABLE: ${{ steps.chrome.outputs.chrome-path }}
+      - run: git diff --exit-code -- app/dompurify.js app/icon_sprite.js app/scss/fontface/_index.scss styles.css

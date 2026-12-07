@@ -2,35 +2,18 @@ const m = require('mithril');
 const rs = require('rswebui');
 const icon = require('icon');
 const brandLogo = require('brand_logo');
-
-const displayErrorMessage = function (message) {
-  m.render(document.getElementById('error'), message);
-};
-
-const verifyLogin = async function (uname, passwd, url, displayAuthError = true) {
-  const loginHeader = {
-    Authorization: `Basic ${btoa(`${uname}:${passwd}`)}`,
-  };
-  if (!url.trim()) {
-    displayErrorMessage('Server-url is missing, please enter json-api url');
-    return;
-  }
-  rs.setKeys('', '', url, false);
-  rs.logon(
-    loginHeader,
-    displayAuthError ? displayErrorMessage : () => { },
-    displayErrorMessage,
-    () => {
-      rs.setKeys(uname, passwd, url);
-      m.route.set('/home');
-    }
-  );
-};
+const LOGIN_TIMEOUT_MS = 15000;
 
 function loginComponent() {
   const urlParams = new URLSearchParams(window.location.search);
   let uname = urlParams.get('Username') || 'webui';
   let passwd = urlParams.get('Password') || '';
+  if (urlParams.has('Password')) {
+    urlParams.delete('Password');
+    const search = urlParams.toString();
+    window.history.replaceState(window.history.state, '',
+      window.location.pathname + (search ? '?' + search : '') + window.location.hash);
+  }
   //  Parenthesised on purpose: === binds tighter than ||, so without them the
   //  test read `(Url || protocol === 'file:') ? default : origin`, and any
   //  ?Url= given was thrown away in favour of the hardcoded default -- the one
@@ -44,6 +27,50 @@ function loginComponent() {
       window.location.host +
       window.location.pathname.replace('/index.html', ''));
   let withOptions = false;
+  let pending = false;
+  let error = '';
+  let active = true;
+  let authenticated = false;
+  let cancelLogin;
+  let loginTimer;
+
+  const fail = (message) => {
+    if (!active) return;
+    clearTimeout(loginTimer);
+    cancelLogin?.();
+    pending = false;
+    error = message;
+    m.redraw();
+  };
+
+  const verifyLogin = (username, password, nodeUrl) => {
+    if (pending) return;
+    let parsed;
+    let authorization;
+    try {
+      parsed = new URL(nodeUrl.trim());
+      if (!['http:', 'https:'].includes(parsed.protocol) || parsed.username || parsed.password
+        || parsed.search || parsed.hash) throw new Error('Invalid node URL');
+      authorization = `Basic ${btoa(`${username}:${password}`)}`;
+    } catch (_) {
+      fail('Check the node URL and login details. Use an HTTP or HTTPS URL without credentials, a query or a fragment.');
+      return;
+    }
+    const endpoint = parsed.href.replace(/\/$/, '');
+    pending = true;
+    authenticated = false;
+    error = '';
+    rs.setKeys('', '', endpoint, false);
+    cancelLogin = rs.logon({ Authorization: authorization }, fail, fail, () => {
+      if (!active) return;
+      clearTimeout(loginTimer);
+      pending = false;
+      authenticated = true;
+      rs.setKeys(username, password, endpoint);
+      m.route.set('/home');
+    });
+    loginTimer = setTimeout(() => fail('The node did not respond. Check its address and try again.'), LOGIN_TIMEOUT_MS);
+  };
 
   const logo = () =>
     m('img.login-logo', { src: brandLogo, alt: '', width: 200, height: 200 });
@@ -55,20 +82,24 @@ function loginComponent() {
       value: uname,
       placeholder: 'Enter your username',
       autocomplete: 'username',
+      disabled: pending,
       oninput: (e) => (uname = e.target.value),
     });
   const buttonLogin = () =>
-    m('button.is-primary[type=submit].submit-btn#loginBtn', [
+    m('button.is-primary[type=submit].submit-btn#loginBtn', { disabled: pending }, [
       icon('sign-in-alt'),
-      'Login',
+      pending ? 'Connecting…' : 'Login',
     ]);
 
   const inputPassword = (placeholder) =>
     m('input[autofocus]', {
       id: 'password',
       type: 'password',
+      'aria-label': 'Password',
       placeholder,
       autocomplete: 'current-password',
+      value: passwd,
+      disabled: pending,
       oncreate: (e) => e.dom.focus(),
       oninput: (e) => (passwd = e.target.value),
     });
@@ -80,12 +111,14 @@ function loginComponent() {
       placeholder: 'Enter node URL',
       value: url,
       spellcheck: false,
+      disabled: pending,
       oninput: (e) => (url = e.target.value),
     });
 
   const optionsButton = () =>
     m('button.login-options.is-quiet[type=button]', {
       'aria-expanded': String(withOptions),
+      disabled: pending,
       onclick: () => (withOptions = !withOptions),
     }, [
       'Advanced options',
@@ -95,18 +128,24 @@ function loginComponent() {
   const field = (id, label, input) =>
     m('.form-field', [m('label', { for: id }, label), input]);
 
-  const textError = () => m('p.error[id=error][aria-live=polite]');
+  const textError = () => m('p.error[id=error][aria-live=polite]', error);
 
   return {
     oninit: () => {
       if (rs.loginKey.isVerified && rs.loginKey.username && rs.loginKey.passwd) {
-        verifyLogin(rs.loginKey.username, rs.loginKey.passwd, rs.loginKey.url, false);
+        verifyLogin(rs.loginKey.username, rs.loginKey.passwd, rs.loginKey.url);
       }
+    },
+    onremove: () => {
+      active = false;
+      clearTimeout(loginTimer);
+      if (!authenticated) cancelLogin?.();
     },
     view: () => {
       return m(
         'form.login-page',
         {
+          'aria-busy': String(pending),
           onsubmit: (ev) => {
             ev.preventDefault();
             verifyLogin(uname, passwd, url);

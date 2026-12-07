@@ -1,21 +1,9 @@
 @use '../abstracts' as *;
 
-// -----------------------------------------------------------------------------
-// The chat history browser.
-//
-// Opened from three places -- a distant chat, a chat room, and a network
-// conversation -- and until now it described itself entirely in inline styles:
-// its own backdrop, its own 780px box, its own header band and its own close
-// button with JS mouseenter/mouseleave handlers. It is the shared modal now;
-// what is left here is the two things that are genuinely its own, a taller box
-// and the list inside it.
-// -----------------------------------------------------------------------------
-
-//  Taller and wider than a form modal: this one is for reading through.
 .modal-content.history-modal {
-  width: min(780px, calc(100% - 2rem));
-  height: min(85vh, calc(100% - 2rem));
-  max-height: calc(100% - 2rem);
+  width: min(var(--history-width), 100%);
+  height: min(var(--history-height), 100%);
+  max-height: 100%;
   min-height: 0;
 }
 

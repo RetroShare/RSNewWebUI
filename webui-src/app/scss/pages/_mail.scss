@@ -795,7 +795,7 @@
           color: var(--ink-dim);
         }
 
-        td.cell-star label.star-check {
+        td.cell-star button.star-check {
           color: var(--line);
 
           &.starred { color: var(--star) !important; }
@@ -892,7 +892,7 @@
     }
 
     td.cell-star {
-      label.star-check {
+      button.star-check {
         cursor: pointer;
         color: var(--line);
         transition: color 0.15s ease;
@@ -965,11 +965,6 @@
 
     &__range { font-variant-numeric: tabular-nums; }
   }
-}
-
-// Hide raw star checkbox
-input.star-check {
-  display: none;
 }
 
 // ==========================================================================
@@ -1049,6 +1044,10 @@ input.star-check {
 }
 
 .msg-view-nav__action {
+  border: 0;
+  padding: 0;
+  margin: 0;
+  min-width: 0;
   display: flex;
   align-items: center;
   gap: 0.4rem;
@@ -1311,57 +1310,54 @@ input.star-check {
   font-size: var(--t-row);
 }
 
-.mail-attachments-bar {
+.compose-mail__recipients__toggles {
   display: flex;
-  flex-wrap: wrap;
+  flex: none;
   align-items: center;
-  gap: var(--s2);
-  margin: var(--s2) 0;
-  padding: var(--s2) var(--s3);
-  border: 1px solid var(--line);
-  border-radius: var(--r-sm);
-  background: var(--ground);
+  gap: var(--s1);
+  margin-left: auto;
+  padding-right: var(--s2);
+}
 
-  &__label {
-    display: flex;
-    align-items: center;
-    gap: var(--s1);
-    color: var(--ink-body);
-    font-size: var(--t-row);
-    font-weight: var(--w-label);
+.mail-recipient-options {
+  width: var(--popover-wide);
 
-    > .icon { color: var(--ink-dim); }
+  > button {
+    min-height: var(--control);
+    height: auto;
+    flex-shrink: 0;
+    padding: var(--s2) var(--s3);
   }
 }
 
-.mail-attachment-chip {
-  display: inline-flex;
-  align-items: center;
+.mail-attachments {
+  display: flex;
+  flex-direction: column;
+  flex: 0 1 auto;
   gap: var(--s1);
-  padding: 2px var(--s2);
-  border: 1px solid var(--line);
-  border-radius: var(--r-sm);
-  background: var(--surface);
-  font-size: var(--t-row);
-  max-width: 100%;
+  margin: 0;
+  padding: 0;
+  max-height: var(--picker-height);
+  overflow-y: auto;
+  list-style: none;
 
-  > .icon { flex: none; color: var(--ink-dim); }
+  &__item {
+    display: flex;
+    align-items: center;
+    gap: var(--s2);
+    padding: var(--s1) var(--s2);
+    border: var(--stroke) solid var(--line);
+    border-radius: var(--r-sm);
+    background: var(--ground);
 
-  &__name { min-width: 0; overflow-wrap: anywhere; color: var(--ink); }
-  &__size { flex: none; color: var(--ink-dim); font-size: var(--t-meta); }
-
-  //  A real button, so it is reachable and announced, rather than an icon
-  //  carrying an onclick and a cursor.
-  &__remove {
-    @include btn-close;
-
-    width: 18px;
-    height: 18px;
-    margin-left: 2px;
-
-    &:hover { color: var(--down-ink); }
-    > .icon { width: 11px; height: 11px; }
+    > .icon { width: var(--s4); height: var(--s4); flex: none; }
+    > button { flex: none; }
   }
+
+  &__details { display: flex; flex-direction: column; flex: 1; min-width: 0; overflow-wrap: anywhere; }
+  &__name { color: var(--ink); font-size: var(--t-row); }
+  small { color: var(--ink-dim); font-size: var(--t-meta); }
+  &__error { color: var(--down-ink); font-size: var(--t-meta); }
 }
 
 /* A message with nothing in it. Not an error, so it is dim rather than red. */
@@ -1506,6 +1502,10 @@ input.star-check {
 }
 
 .compose-mail {
+  border: 0;
+  padding: 0;
+  margin: 0;
+  min-width: 0;
   display: flex;
   flex-direction: column;
   height: 100%;
@@ -1545,10 +1545,12 @@ input.star-check {
 
       .recipients {
         width: 100%;
+        min-width: 0;
         @include flex($gap: 0.5rem);
         flex-wrap: wrap;
 
         &__selected {
+          max-width: 100%;
           padding: 0.2rem 0.6rem;
           @include flex($align: center, $gap: 0.4rem);
           border: 1px solid var(--line);
@@ -1564,63 +1566,28 @@ input.star-check {
               color: var(--down);
             }
           }
+          > span { overflow-wrap: anywhere; min-width: 0; }
         }
 
         &__input {
           display: flex;
           position: relative;
           flex-grow: 1;
+          min-width: 0;
 
           &-field {
             flex-grow: 1;
-            min-width: 180px;
+            min-width: 0;
+            width: 100%;
             padding: 0.25rem 0.5rem;
             border: none;
             box-shadow: none;
             font-size: var(--t-row);
             outline: none;
 
-            &:focus + .recipients__input-list {
-              display: flex;
-            }
-          }
-
-          &-list {
-            z-index: 10;
-            position: absolute;
-            top: 2rem;
-            padding: 0;
-            width: min(24rem, calc(100vw - 3rem));
-            max-width: 100%;
-            max-height: 15rem;
-            flex-direction: column;
-            overflow: auto;
-            display: none;
-            background: var(--surface);
-            border: 1px solid var(--line);
-            border-radius: var(--r-md);
-            box-shadow: var(--lift);
-
-            &:hover {
-              display: flex;
-            }
-
-            li {
-              list-style: none;
-              padding: 0.5rem 0.75rem;
-              cursor: pointer;
-              background: var(--surface);
-              border-bottom: 1px solid var(--sunken);
-              font-size: var(--t-row);
-
-              &:hover {
-                background: var(--select-faint);
-                color: var(--brand);
-              }
-
-              &:last-child {
-                border-bottom: 0px;
-              }
+            &:focus-visible {
+              outline: var(--stroke) solid var(--select-edge);
+              box-shadow: var(--ring);
             }
           }
         }
@@ -2099,7 +2066,7 @@ input.star-check {
 
 //  Autocomplete rows carry enough to tell two identities with the same
 //  nickname apart: the avatar and the full GXS id, not just a name.
-.recipients__input-list .mail-recipient-result {
+.mail-recipient-options .mail-recipient-result {
   display: flex;
   align-items: center;
   gap: var(--s2);
@@ -2111,7 +2078,7 @@ input.star-check {
   &__details {
     display: flex;
     flex-direction: column;
-    gap: 2px;
+    gap: var(--control-inset);
     min-width: 0;
   }
 
