@@ -205,21 +205,31 @@ function loadIdentityDetails(id, force = false) {
   }
   if (cached && cached.promise) return cached.promise;
 
+  //  A forced refresh asks again over a good entry. The core answers false with
+  //  zeroed details when the identity has left its cache, and a request can
+  //  fail: neither replaces the good entry, which every other caller (avatars
+  //  in chat, comments, mail) keeps getting, also while the request runs.
+  const usable = (details) => Boolean(details && isUsableIdentityId(String(details.mId || '')));
+  const previous = cached && usable(cached.details) ? cached.details : null;
+  const store = (details) => {
+    identityDetailsCache.set(id, { details: usable(details) || !previous ? details : previous });
+  };
+
   const promise = rs.rsJsonApiRequest('/rsIdentity/getIdDetails', { id })
     .then((response) => {
       if (rs.loginKey?.generation !== login) return null;
       const details = response && response.body ? response.body.details : null;
-      identityDetailsCache.set(id, { details });
+      store(details);
       m.redraw();
       return details;
     })
     .catch(() => {
       if (rs.loginKey?.generation !== login) return null;
-      identityDetailsCache.set(id, { details: null });
+      store(null);
       return null;
     });
 
-  identityDetailsCache.set(id, { promise });
+  identityDetailsCache.set(id, previous ? { promise, details: previous } : { promise });
   return promise;
 }
 
