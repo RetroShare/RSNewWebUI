@@ -21,6 +21,26 @@ const {
   isDistantChatActive,
 } = require('people/people_state');
 
+//  All Users is every identity the node knows, tens of thousands on an old
+//  profile, and sorting them costs tens of milliseconds. The sorted, filtered
+//  list is kept until the identity list or the search changes, instead of
+//  being rebuilt by every redraw.
+let allUsersCache = { users: null, search: null, items: [] };
+
+function allUsersMatching(users, search) {
+  if (allUsersCache.users !== users || allUsersCache.search !== search) {
+    const needle = search.toLowerCase();
+    allUsersCache = {
+      users,
+      search,
+      items: (peopleUtil.sortUsers(users) || []).filter(
+        (item) => (item.mGroupName || 'Unknown').toLowerCase().includes(needle)
+      ),
+    };
+  }
+  return allUsersCache.items;
+}
+
 function formatRelativeTime(ts) {
   if (!ts) return '';
   const now = Math.floor(Date.now() / 1000);
@@ -53,15 +73,12 @@ const PeopleSidebar = () => {
       const unreadChatsCount = Object.values(State.unreadChatCount || {})
         .reduce((total, count) => total + count, 0);
 
-      if (State.mainTab === 'people') {
-        let baseList;
-        if (State.activeFilter === 'own') {
-          baseList = peopleUtil.sortIds(State.ownGxsIds) || [];
-        } else if (State.activeFilter === 'contacts') {
-          baseList = peopleUtil.contactlist(rs.userList.users) || [];
-        } else {
-          baseList = peopleUtil.sortUsers(rs.userList.users) || [];
-        }
+      if (State.mainTab === 'people' && State.activeFilter !== 'own' && State.activeFilter !== 'contacts') {
+        displayItems = allUsersMatching(rs.userList.users || [], State.searchString);
+      } else if (State.mainTab === 'people') {
+        const baseList = State.activeFilter === 'own'
+          ? peopleUtil.sortIds(State.ownGxsIds) || []
+          : peopleUtil.contactlist(rs.userList.users) || [];
 
         displayItems = baseList.filter((item) => {
           const name = State.activeFilter === 'own' ? (rs.userList.username(item) || 'Unknown') : (item.mGroupName || 'Unknown');

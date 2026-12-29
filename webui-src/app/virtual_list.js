@@ -11,15 +11,38 @@ module.exports = () => {
   let scrollTop = 0;
   let estimate = 0;
   let resetKey;
+  //  What the last render laid out: the row offsets and the window of rows it
+  //  mounted. A scroll that stays inside that window changes nothing on screen.
+  let offsets = [0];
+  let shown = [0, 0];
+  let pendingForce = false;
 
-  const redraw = () => {
+  const windowAt = () => {
+    const count = offsets.length - 1;
+    if (!(viewport > 0 && estimate > 0)) return [0, 0];
+    let start = 0;
+    while (start < count && offsets[start + 1] <= scrollTop) start++;
+    let end = start;
+    while (end < count && offsets[end] < scrollTop + viewport) end++;
+    return [Math.max(0, start - OVERSCAN), Math.min(count, end + OVERSCAN)];
+  };
+
+  //  Every app redraw re-runs every view, so the list asks for one only when
+  //  the mounted rows have to change: a new window, a new viewport height or a
+  //  measured row height (force).
+  const redraw = (force) => {
+    if (force) pendingForce = true;
     if (frame) return;
     frame = requestAnimationFrame(() => {
       frame = null;
       if (!root) return;
+      const resized = viewport !== root.clientHeight;
       viewport = root.clientHeight;
       scrollTop = root.scrollTop;
-      m.redraw();
+      const next = windowAt();
+      const forced = pendingForce;
+      pendingForce = false;
+      if (forced || resized || next[0] !== shown[0] || next[1] !== shown[1]) m.redraw();
     });
   };
 
@@ -43,10 +66,10 @@ module.exports = () => {
             changed = true;
           }
         });
-        if (changed) redraw();
+        if (changed) redraw(true);
       });
       observer.observe(root);
-      redraw();
+      redraw(true);
     },
     onbeforeupdate: ({ attrs }) => {
       if (attrs.resetKey !== resetKey) {
@@ -62,24 +85,21 @@ module.exports = () => {
     },
     view: ({ attrs }) => {
       const items = attrs.items || [];
-      const offsets = [0];
+      offsets = [0];
       items.forEach((item) => {
         offsets.push(offsets[offsets.length - 1] + (heights.get(String(attrs.itemKey(item))) || estimate));
       });
-      let start = 0;
-      let end = 0;
-      if (viewport > 0 && estimate > 0) {
-        while (start < items.length && offsets[start + 1] <= scrollTop) start++;
-        end = start;
-        while (end < items.length && offsets[end] < scrollTop + viewport) end++;
-        start = Math.max(0, start - OVERSCAN);
-        end = Math.min(items.length, end + OVERSCAN);
-      }
+      shown = windowAt();
+      const [start, end] = shown;
       return m('.friends-scroll.virtual-list', {
         role: 'list',
         'aria-label': attrs.label,
         tabindex: 0,
-        onscroll: redraw,
+        //  No automatic app redraw per scroll event: redraw() decides.
+        onscroll: (event) => {
+          event.redraw = false;
+          redraw(false);
+        },
       }, items.length ? [
         m('.virtual-list__spacer', { key: 'before', 'aria-hidden': 'true', style: { height: `${offsets[start]}px` } }),
         ...items.slice(start, end).map((item, index) => m('.virtual-list__row', {
